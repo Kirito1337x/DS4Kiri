@@ -7,7 +7,33 @@ namespace DualSenseApp.Services
     {
         public const string CliPath = @"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe";
 
+        private static readonly object Gate = new();
+        private static Task _queue = Task.CompletedTask;
+
         public static bool Installed => File.Exists(CliPath);
+
+        /// <summary>
+        /// Queues the HidHide update on a background task so the UI and the
+        /// controller polling loop never block on HidHideCLI (it can take seconds).
+        /// Calls run one at a time, in order.
+        /// </summary>
+        public static void ApplyAsync(bool enableCloak, string? devicePath, bool forceAdminPrompt = false)
+        {
+            if (!Installed)
+                return;
+            lock (Gate)
+                _queue = _queue.ContinueWith(_ => Apply(enableCloak, devicePath, forceAdminPrompt),
+                    TaskScheduler.Default);
+        }
+
+        /// <summary>Waits for queued updates (used on exit).</summary>
+        public static void Flush(int timeoutMs)
+        {
+            Task pending;
+            lock (Gate)
+                pending = _queue;
+            try { pending.Wait(timeoutMs); } catch { }
+        }
 
         public static void Apply(bool enableCloak, string? devicePath, bool forceAdminPrompt = false)
         {
@@ -16,15 +42,10 @@ namespace DualSenseApp.Services
 
             try
             {
-                string currentExe = Process.GetCurrentProcess().MainModule?.FileName ?? "";
-                string builtExe = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DualSenseApp.exe");
-
-                var parts = new List<string>
-                {
-                    $"\"{CliPath}\" --app-reg \"{currentExe}\""
-                };
-                if (File.Exists(builtExe) && !string.Equals(builtExe, currentExe, StringComparison.OrdinalIgnoreCase))
-                    parts.Add($"\"{CliPath}\" --app-reg \"{builtExe}\"");
+                string currentExe = Environment.ProcessPath ?? "";
+                var parts = new List<string>();
+                if (!string.IsNullOrEmpty(currentExe))
+                    parts.Add($"\"{CliPath}\" --app-reg \"{currentExe}\"");
 
                 string? instanceId = ToInstanceId(devicePath);
                 if (!string.IsNullOrWhiteSpace(instanceId))
@@ -56,7 +77,7 @@ namespace DualSenseApp.Services
                     Verb = forceAdminPrompt ? "runas" : ""
                 };
                 using var p = Process.Start(psi);
-                p?.WaitForExit(2500);
+                p?.WaitForExit(forceAdminPrompt ? 30000 : 4000);
             }
             catch { }
         }
@@ -72,7 +93,7 @@ namespace DualSenseApp.Services
             int guid = id.IndexOf('{');
             if (guid > 0)
                 id = id[..guid].TrimEnd('\\');
-            return id;
+            return id.ToUpperInvariant();
         }
     }
 }

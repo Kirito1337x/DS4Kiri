@@ -1,0 +1,10 @@
+bin/
+obj/
+portable/
+.vs/
+*.user
+config.json
+config.json.bad
+config.json.tmp
+error.log
+preview/

@@ -14,6 +14,12 @@ namespace DualSenseApp.Native
         public const uint ModShift = 0x0004;
         public const uint ModNorepeat = 0x4000;
 
+        public static readonly IntPtr HwndBroadcast = new(0xFFFF);
+        public static readonly int WmShowInstance = RegisterWindowMessage("DS4Kiri.ShowInstance");
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string message);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
         [DllImport("user32.dll")] public static extern int SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);

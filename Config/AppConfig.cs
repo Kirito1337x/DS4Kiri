@@ -4,6 +4,12 @@ using System.Windows.Forms;
 
 namespace DualSenseApp.Config
 {
+    public enum OutputMode
+    {
+        PlayStation,
+        Xbox360
+    }
+
     public enum TouchpadMode
     {
         Off,
@@ -64,10 +70,14 @@ namespace DualSenseApp.Config
         public int StickSensitivityL { get; set; } = 100;
         public int StickSensitivityR { get; set; } = 100;
         public int VibrationIntensity { get; set; } = 100;
+        public bool VibrationEnabled { get; set; } = true;
         public int TriggerRangeL { get; set; } = 100; // 0-100%
         public int TriggerRangeR { get; set; } = 100;
         public bool XboxMode { get; set; } = true;
-        public bool UniversalMode { get; set; }
+        // Legacy (v1 "Universal" mode, now part of Xbox 360 mode). Read only to migrate old configs.
+        [JsonPropertyName("UniversalMode")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool LegacyUniversalMode { get; set; }
         public TouchpadMode TouchpadMode { get; set; } = TouchpadMode.Button;
         public TouchpadClick TouchpadClick { get; set; } = TouchpadClick.Back;
         public TriggerPreset TriggerPresetL { get; set; } = TriggerPreset.Off;
@@ -88,10 +98,10 @@ namespace DualSenseApp.Config
                 StickSensitivityL = StickSensitivityL,
                 StickSensitivityR = StickSensitivityR,
                 VibrationIntensity = VibrationIntensity,
+                VibrationEnabled = VibrationEnabled,
                 TriggerRangeL = TriggerRangeL,
                 TriggerRangeR = TriggerRangeR,
                 XboxMode = XboxMode,
-                UniversalMode = UniversalMode,
                 TouchpadMode = TouchpadMode,
                 TouchpadClick = TouchpadClick,
                 TriggerPresetL = TriggerPresetL,
@@ -123,7 +133,12 @@ namespace DualSenseApp.Config
 
     public sealed class AppConfig
     {
+        public const int CurrentVersion = 2;
+
+        /// <summary>2 = v2.0 layout (new theme list, no Universal mode).</summary>
+        public int ConfigVersion { get; set; }
         public int ThemeIndex { get; set; }
+        public bool EffectsEnabled { get; set; } = true;
         public bool AutoHidHide { get; set; }
         public int? DeadzonePercent { get; set; }
         public bool StartWithWindows { get; set; }
@@ -147,37 +162,85 @@ namespace DualSenseApp.Config
         public void EnsureProfiles()
         {
             if (Profiles.Count == 0)
-            {
                 Profiles.Add(new PadProfile { Name = "Default" });
-                Profiles.Add(new PadProfile
-                {
-                    Name = "FPS Aim",
-                    StickSensitivityL = 120,
-                    StickSensitivityR = 100,
-                    TriggerPresetL = TriggerPreset.Resist,
-                    TriggerPresetR = TriggerPreset.Pulse,
-                    TouchpadMode = TouchpadMode.Button
-                });
-                Profiles.Add(new PadProfile
-                {
-                    Name = "Desktop",
-                    XboxMode = false,
-                    TouchpadMode = TouchpadMode.Mouse
-                });
-            }
 
             if (string.IsNullOrWhiteSpace(ActiveProfileName))
                 ActiveProfileName = Profiles[0].Name;
         }
 
-        public PadProfile NextProfile()
+        public PadProfile NextProfile() => StepProfile(+1);
+
+        public PadProfile PreviousProfile() => StepProfile(-1);
+
+        private PadProfile StepProfile(int direction)
         {
             EnsureProfiles();
             int idx = Profiles.FindIndex(p =>
                 string.Equals(p.Name, ActiveProfileName, StringComparison.OrdinalIgnoreCase));
-            idx = (idx + 1) % Profiles.Count;
+            if (idx < 0)
+                idx = 0;
+            idx = ((idx + direction) % Profiles.Count + Profiles.Count) % Profiles.Count;
             ActiveProfileName = Profiles[idx].Name;
             return Profiles[idx];
+        }
+
+        /// <summary>Restores every setting to its default (single "Default" profile, kirito1337.org theme).</summary>
+        public void ResetToDefaults()
+        {
+            var d = new AppConfig();
+            ThemeIndex = d.ThemeIndex;
+            EffectsEnabled = d.EffectsEnabled;
+            AutoHidHide = d.AutoHidHide;
+            DeadzonePercent = null;
+            StartWithWindows = d.StartWithWindows;
+            MinimizeToTray = d.MinimizeToTray;
+            Hotkeys = new HotkeyConfig();
+            Profiles = new List<PadProfile> { new() { Name = "Default" } };
+            ActiveProfileName = "Default";
+            ConfigVersion = CurrentVersion;
+        }
+
+        public PadProfile? FindProfile(string name) => Profiles.FirstOrDefault(p =>
+            string.Equals(p.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Saves the active profile's settings under <paramref name="name"/> (overwrites a profile with that name) and makes it active.</summary>
+        public PadProfile SaveProfileAs(string name)
+        {
+            name = name.Trim();
+            var copy = ActiveProfile.Clone();
+            copy.Name = name;
+            // Copy-on-write: the controller thread may be reading the list.
+            var list = new List<PadProfile>(Profiles);
+            int existing = list.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0)
+            {
+                copy.ProcessNames = new List<string>(list[existing].ProcessNames);
+                list[existing] = copy;
+            }
+            else
+            {
+                copy.ProcessNames = new List<string>();
+                list.Add(copy);
+            }
+            Profiles = list;
+            ActiveProfileName = name;
+            return copy;
+        }
+
+        /// <summary>Deletes a profile; the last remaining one cannot be deleted.</summary>
+        public bool DeleteProfile(string name)
+        {
+            if (Profiles.Count <= 1)
+                return false;
+            int idx = Profiles.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+                return false;
+            var list = new List<PadProfile>(Profiles);
+            list.RemoveAt(idx);
+            if (string.Equals(ActiveProfileName, name, StringComparison.OrdinalIgnoreCase))
+                ActiveProfileName = list[Math.Min(idx, list.Count - 1)].Name;
+            Profiles = list;
+            return true;
         }
 
         public Color ResolveLightbar(Color themeColor)

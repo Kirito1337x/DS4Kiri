@@ -37,6 +37,22 @@ namespace DualSenseApp.Hid
                 o = 1;
                 s.Bluetooth = len > 64;
             }
+            else if (buf[0] == 0x01 && len >= 10)
+            {
+                // Reduced Bluetooth report sent before the pad is switched to full
+                // mode: same layout as a DualShock 4 (sticks, buttons, then triggers).
+                s.Bluetooth = true;
+                s.LX = buf[1];
+                s.LY = buf[2];
+                s.RX = buf[3];
+                s.RY = buf[4];
+                DecodeFaceAndDpad(s, buf[5]);
+                DecodeButtons(s, buf[6], buf[7]);
+                s.L2 = buf[8];
+                s.R2 = buf[9];
+                s.BatteryPercent = -1;
+                return true;
+            }
             else
             {
                 return false;
@@ -177,6 +193,20 @@ namespace DualSenseApp.Hid
             s.Cross = (b0 & 0x20) != 0;
             s.Circle = (b0 & 0x40) != 0;
             s.Triangle = (b0 & 0x80) != 0;
+        }
+
+        private static void DecodeButtons(PadState s, byte b1, byte b2)
+        {
+            s.L1 = (b1 & 0x01) != 0;
+            s.R1 = (b1 & 0x02) != 0;
+            s.L2Click = (b1 & 0x04) != 0;
+            s.R2Click = (b1 & 0x08) != 0;
+            s.Create = (b1 & 0x10) != 0;
+            s.Options = (b1 & 0x20) != 0;
+            s.L3 = (b1 & 0x40) != 0;
+            s.R3 = (b1 & 0x80) != 0;
+            s.Ps = (b2 & 0x01) != 0;
+            s.TouchpadClick = (b2 & 0x02) != 0;
         }
 
         private static void DecodeTouch(byte c0, byte c1, byte c2, byte c3, out bool active, out int x, out int y)
