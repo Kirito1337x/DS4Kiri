@@ -14,6 +14,7 @@ namespace DualSenseApp.Hid
         private GenericHidPad(HidDevice device, ReportDescriptor descriptor, IEnumerable<Report> reports)
         {
             _device = device;
+            try { Name = device.GetProductName() ?? device.GetFriendlyName() ?? "Gamepad"; } catch { }
             _descriptor = descriptor;
             _inputReports = reports
                 .GroupBy(report => report.ReportID)
@@ -22,14 +23,15 @@ namespace DualSenseApp.Hid
 
         public int VendorId => _device.VendorID;
         public int ProductId => _device.ProductID;
-        public string Name => _device.GetProductName() ?? _device.GetFriendlyName();
+        public string Name { get; } = "Gamepad";
         public int InputBufferSize => Math.Max(_device.GetMaxInputReportLength(), _descriptor.MaxInputReportLength);
 
         public static GenericHidPad? Find()
         {
             foreach (HidDevice device in DeviceList.Local.GetHidDevices())
             {
-                if (device.VendorID == SonyPad.SonyVid ||
+                // Sony pads have their own driver path; Microsoft pads already speak XInput.
+                if (device.VendorID == SonyPad.SonyVid || device.VendorID == 0x045E ||
                     device.GetMaxInputReportLength() < 5 ||
                     IsViGEmVirtualController(device))
                     continue;

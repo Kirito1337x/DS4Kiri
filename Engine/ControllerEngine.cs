@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using DualSenseApp.Config;
 using DualSenseApp.Hid;
@@ -5,18 +6,20 @@ using DualSenseApp.Mapping;
 using DualSenseApp.Services;
 using Nefarius.ViGEm.Client;
 using Nefarius.ViGEm.Client.Targets;
-using Nefarius.ViGEm.Client.Targets.Xbox360;
 
 namespace DualSenseApp.Engine
 {
     public sealed class ControllerEngine : IDisposable
     {
+        private const int OutputRefreshMs = 2000;
+
         private readonly AppConfig _config;
         private readonly object _stateLock = new();
+        private readonly object _vigemLock = new();
         private readonly InputMapper _mapper = new();
 
         private ViGEmClient? _vigem;
-        private IXbox360Controller? _xbox;
+        private IXbox360Controller? _xbox; // owned by the polling thread
         private Thread? _worker;
         private volatile bool _running;
         private volatile bool _installing;
@@ -26,19 +29,23 @@ namespace DualSenseApp.Engine
         private volatile byte _rumbleLeft, _rumbleRight;
         private byte _outSeq;
         private int _lightbarArgb;
+        private int _lastOutputHash;
+        private long _lastOutputTick;
         private PadState _hud = new();
         private string? _lastHidPath;
 
         public volatile bool XboxModeActive = true;
-        public volatile bool UniversalModeActive;
         public volatile bool VigemInstalled;
         public volatile bool IsConnected;
-        public volatile string StatusText = "SEARCHING UNIT...";
-        public volatile string ConnText = "LINK: OFFLINE";
+        public volatile bool VirtualPadConnected;
+        public volatile string DeviceName = "No controller";
+        public volatile string StatusText = "Starting…";
+        public volatile string DetailText = "";
         public Color LightbarFallback = Color.FromArgb(255, 42, 133);
 
         public bool IsInstalling => _installing;
         public bool IsRunning => _running;
+        public bool IsPausedByUser => _connectionPaused;
 
         public event Action? Changed;
 
@@ -46,8 +53,13 @@ namespace DualSenseApp.Engine
         {
             _config = config;
             XboxModeActive = config.ActiveProfile.XboxMode;
-            UniversalModeActive = config.ActiveProfile.UniversalMode;
             _lightbarArgb = config.ResolveLightbar(LightbarFallback).ToArgb();
+        }
+
+        public OutputMode Mode
+        {
+            get => XboxModeActive ? OutputMode.Xbox360 : OutputMode.PlayStation;
+            set => XboxModeActive = value == OutputMode.Xbox360;
         }
 
         public PadState Snapshot()
@@ -58,27 +70,7 @@ namespace DualSenseApp.Engine
 
         public void Start()
         {
-            try
-            {
-                _vigem = new ViGEmClient();
-                _xbox = _vigem.CreateXbox360Controller();
-                _xbox.AutoSubmitReport = false;
-                _xbox.FeedbackReceived += (_, e) =>
-                {
-                    _rumbleLeft = e.LargeMotor;
-                    _rumbleRight = e.SmallMotor;
-                };
-                _xbox.Connect();
-                VigemInstalled = true;
-            }
-            catch
-            {
-                VigemInstalled = false;
-                StatusText = "MISSING VIGEMBUS DRIVER!";
-                ConnText = "CLICK '1-CLICK ALL DRIVERS' BELOW TO INSTALL";
-                Changed?.Invoke();
-                return;
-            }
+            TryInitVigem();
 
             if (_running)
                 return;
@@ -87,24 +79,50 @@ namespace DualSenseApp.Engine
             {
                 IsBackground = true,
                 Name = "SonyPadPoll",
-                Priority = ThreadPriority.Highest
+                Priority = ThreadPriority.AboveNormal
             };
             _worker.Start();
+        }
+
+        /// <summary>Connects to the ViGEmBus driver. Safe to call again after installing it.</summary>
+        public bool TryInitVigem()
+        {
+            lock (_vigemLock)
+            {
+                if (_vigem != null)
+                    return true;
+                try
+                {
+                    _vigem = new ViGEmClient();
+                    VigemInstalled = true;
+                }
+                catch
+                {
+                    _vigem = null;
+                    VigemInstalled = false;
+                }
+                Changed?.Invoke();
+                return VigemInstalled;
+            }
         }
 
         public void Stop()
         {
             _running = false;
-            try { _xbox?.Disconnect(); } catch { }
-            try { _vigem?.Dispose(); } catch { }
-            _xbox = null;
-            _vigem = null;
+            try { _worker?.Join(1500); } catch { }
+            _worker = null;
+            SyncVirtualPad(false);
+            lock (_vigemLock)
+            {
+                try { _vigem?.Dispose(); } catch { }
+                _vigem = null;
+            }
         }
 
         public void ApplyHidHide(bool forceAdmin = false)
         {
-            bool cloak = (XboxModeActive || UniversalModeActive) && _config.AutoHidHide;
-            HidHideService.Apply(cloak, _lastHidPath, forceAdmin);
+            bool cloak = XboxModeActive && _config.AutoHidHide;
+            HidHideService.ApplyAsync(cloak, _lastHidPath, forceAdmin);
         }
 
         public async Task InstallDriversAsync(bool vigem, bool hidHide)
@@ -113,8 +131,8 @@ namespace DualSenseApp.Engine
                 return;
 
             _installing = true;
-            StatusText = "DOWNLOADING OFFICIAL DRIVER SETUP...";
-            ConnText = "POWERSHELL // APPROVE THE WINDOWS ADMIN PROMPT";
+            StatusText = "Installing drivers…";
+            DetailText = "Approve the Windows administrator prompt to continue";
             Changed?.Invoke();
 
             bool completed = false;
@@ -126,8 +144,8 @@ namespace DualSenseApp.Engine
             }
             catch (Exception ex)
             {
-                StatusText = "DRIVER INSTALLATION FAILED";
-                ConnText = ex.GetBaseException().Message;
+                StatusText = "Driver installation failed";
+                DetailText = ex.GetBaseException().Message;
                 throw;
             }
             finally
@@ -135,23 +153,23 @@ namespace DualSenseApp.Engine
                 _installing = false;
                 if (completed)
                 {
-                    if (vigem && !rebootRequired && !VigemInstalled)
-                        Start();
+                    if (vigem && !rebootRequired)
+                        TryInitVigem();
 
                     if (rebootRequired)
                     {
-                        StatusText = "RESTART WINDOWS TO FINISH DRIVER SETUP";
-                        ConnText = "DRIVER INSTALLER REQUESTED A REBOOT";
+                        StatusText = "Restart Windows to finish driver setup";
+                        DetailText = "The driver installer asked for a reboot";
                     }
                     else if (vigem && !VigemInstalled)
                     {
-                        StatusText = "VIGEMBUS INSTALLED";
-                        ConnText = "RESTART WINDOWS IF THE DRIVER IS NOT READY";
+                        StatusText = "ViGEmBus installed";
+                        DetailText = "Restart Windows if the driver is not ready yet";
                     }
                     else
                     {
-                        StatusText = "DRIVER SETUP COMPLETED";
-                        ConnText = "OFFICIAL NEFARIUS PACKAGES INSTALLED";
+                        StatusText = "Driver setup completed";
+                        DetailText = "Official Nefarius packages installed";
                     }
                 }
                 Changed?.Invoke();
@@ -162,172 +180,153 @@ namespace DualSenseApp.Engine
         {
             while (_running)
             {
-                if (_connectRequested)
+                try
                 {
-                    _connectRequested = false;
-                    _connectionPaused = false;
-                    _disconnectRequested = false;
+                    PollOnce();
                 }
-
-                if (_connectionPaused)
+                catch (Exception ex)
                 {
-                    IsConnected = false;
-                    StatusText = "DISCONNECTED BY USER";
-                    ConnText = "PRESS CONNECT TO RESUME";
-                    lock (_stateLock)
-                        _hud = new PadState();
-                    Changed?.Invoke();
-                    Thread.Sleep(500);
-                    continue;
-                }
-
-                if (UniversalModeActive)
-                {
-                    GenericHidPad? genericPad = GenericHidPad.Find();
-                    if (genericPad != null)
-                    {
-                        PollGenericController(genericPad);
-                        continue;
-                    }
-                }
-
-                using var pad = SonyPad.Find();
-                if (pad == null)
-                {
-                    if (UniversalModeActive)
-                    {
-                        IsConnected = false;
-                        _mapper.ResetTransient();
-                        if (!_installing)
-                        {
-                            StatusText = "WAITING FOR UNIVERSAL HID GAMEPAD...";
-                            ConnText = "CONNECT A USB OR BLUETOOTH GAMEPAD";
-                        }
-                        lock (_stateLock)
-                            _hud = new PadState();
-                        Changed?.Invoke();
-                        Thread.Sleep(1000);
-                        continue;
-                    }
-
-                    IsConnected = false;
-                    _mapper.ResetTransient();
-                    if (!_installing)
-                    {
-                        StatusText = "WAITING FOR DUALSENSE UNIT...";
-                        ConnText = "LINK: OFFLINE // PRESS PS BUTTON OR RESET HIDHIDE";
-                    }
-                    lock (_stateLock)
-                        _hud = new PadState();
-                    Changed?.Invoke();
+                    // Never let a device error kill the polling thread (and the app).
+                    Debug.WriteLine($"Polling error: {ex}");
+                    ErrorLog.Write("Polling loop", ex);
+                    SyncVirtualPad(false);
+                    SetOffline("Controller error, retrying…", ex.GetBaseException().Message);
                     Thread.Sleep(1000);
-                    continue;
                 }
-
-                if (!pad.TryOpen())
-                {
-                    IsConnected = false;
-                    if (!_installing)
-                    {
-                        StatusText = $"UNIT [{pad.Device!.VendorID:X4}:{pad.Device.ProductID:X4}] LOCKED!";
-                        ConnText = "CLOSE DS4WINDOWS OR STEAM IN BACKGROUND";
-                    }
-                    lock (_stateLock)
-                        _hud = new PadState();
-                    Changed?.Invoke();
-                    Thread.Sleep(1000);
-                    continue;
-                }
-
-                _lastHidPath = pad.DevicePath;
-                bool isDs4 = pad.Device!.ProductID is 0x05C4 or 0x09CC or 0x0BA0;
-                string padName = isDs4 ? "DUALSHOCK 4" : "DUALSENSE";
-                int maxIn = pad.Device.GetMaxInputReportLength();
-                bool bluetooth = maxIn > 64;
-                IsConnected = false;
-                StatusText = $"{padName} DETECTED [{pad.Device.VendorID:X4}:{pad.Device.ProductID:X4}]";
-                ConnText = "WAITING FOR VALID INPUT...";
-                Changed?.Invoke();
-
-                byte[] buffer = new byte[pad.InputBufferSize];
-                int idleWrites = 0;
-
-                while (_running && !_disconnectRequested && !_connectRequested && !_connectionPaused)
-                {
-                    if (!pad.TryRead(buffer, out int n))
-                        break;
-                    if (n <= 0)
-                        continue;
-
-                    if (!DualSenseReports.TryParse(buffer, n, pad.Device.ProductID, out var state))
-                        continue;
-
-                    state.VendorId = pad.Device.VendorID;
-                    state.Bluetooth = bluetooth || state.Bluetooth;
-                    if (!IsConnected)
-                    {
-                        IsConnected = true;
-                        StatusText = $"{padName} LINKED [{pad.Device.VendorID:X4}:{pad.Device.ProductID:X4}]";
-                        ConnText = $"CHANNEL: {(state.Bluetooth ? "BLUETOOTH WIRELESS" : "USB DIRECT")} // PACKET {maxIn}B";
-                        ApplyHidHide();
-                        Changed?.Invoke();
-                    }
-                    lock (_stateLock)
-                        _hud = state;
-
-                    var profile = _config.ActiveProfile;
-                    bool xboxMode = XboxModeActive || UniversalModeActive;
-                    _mapper.Map(state, profile, xboxMode ? _xbox : null, xboxMode);
-
-                    idleWrites++;
-                    if (idleWrites >= 2)
-                    {
-                        idleWrites = 0;
-                        WriteOutput(pad, state, profile);
-                    }
-                }
-
-                bool manuallyDisconnected = _disconnectRequested || _connectionPaused;
-                _disconnectRequested = false;
-                IsConnected = false;
-                StatusText = manuallyDisconnected ? "DISCONNECTED BY USER" : "WAITING FOR DUALSENSE UNIT...";
-                ConnText = manuallyDisconnected
-                    ? "PRESS CONNECT TO RESUME"
-                    : "LINK: OFFLINE // PRESS PS BUTTON OR RESET HIDHIDE";
-                lock (_stateLock)
-                    _hud = new PadState();
-                pad.Close();
-                _mapper.ResetTransient();
-                Changed?.Invoke();
             }
+            SyncVirtualPad(false);
+        }
+
+        private void PollOnce()
+        {
+            if (_connectRequested)
+            {
+                _connectRequested = false;
+                _connectionPaused = false;
+                _disconnectRequested = false;
+            }
+
+            if (_connectionPaused)
+            {
+                SyncVirtualPad(false);
+                SetOffline("Disconnected", "Press Connect to resume", "Paused");
+                Thread.Sleep(300);
+                return;
+            }
+
+            using var pad = SonyPad.Find();
+            if (pad == null)
+            {
+                // Xbox 360 mode also turns any other HID gamepad into a virtual Xbox pad.
+                if (XboxModeActive && GenericHidPad.Find() is { } genericPad)
+                {
+                    using (genericPad)
+                        PollGenericController(genericPad);
+                    return;
+                }
+
+                SyncVirtualPad(false);
+                if (!_installing)
+                {
+                    SetOffline(
+                        "Waiting for a controller…",
+                        XboxModeActive
+                            ? "Connect a DualSense, DualShock 4 or any USB / Bluetooth gamepad"
+                            : "Connect a DualSense or DualShock 4 via USB or Bluetooth");
+                }
+                Thread.Sleep(1000);
+                return;
+            }
+
+            string ids = $"{pad.Device!.VendorID:X4}:{pad.Device.ProductID:X4}";
+            bool isDs4 = pad.Device.ProductID is 0x05C4 or 0x09CC or 0x0BA0;
+            string padName = isDs4 ? "DualShock 4" : "DualSense";
+
+            if (!pad.TryOpen())
+            {
+                SyncVirtualPad(false);
+                if (!_installing)
+                    SetOffline($"{padName} is in use", $"Close DS4Windows, Steam Input or other controller tools · {ids}", padName);
+                Thread.Sleep(1000);
+                return;
+            }
+
+            _lastHidPath = pad.DevicePath;
+            int maxIn = pad.Device.GetMaxInputReportLength();
+            bool bluetooth = maxIn > 64;
+            IsConnected = false;
+            DeviceName = padName;
+            StatusText = "Connecting…";
+            DetailText = $"Waiting for input · {ids}";
+            Changed?.Invoke();
+
+            pad.RequestFullReports(isDs4);
+
+            byte[] buffer = new byte[pad.InputBufferSize];
+            _lastOutputHash = 0;
+
+            while (_running && !_disconnectRequested && !_connectRequested && !_connectionPaused)
+            {
+                if (!pad.TryRead(buffer, out int n))
+                    break;
+                if (n <= 0)
+                    continue;
+
+                if (!DualSenseReports.TryParse(buffer, n, pad.Device.ProductID, out var state))
+                    continue;
+
+                state.VendorId = pad.Device.VendorID;
+                state.Bluetooth = bluetooth || state.Bluetooth;
+                bool firstReport = !IsConnected;
+                if (firstReport)
+                {
+                    IsConnected = true;
+                    DeviceName = padName;
+                    StatusText = "Connected";
+                    DetailText = $"{(state.Bluetooth ? "Bluetooth" : "USB")} · {ids}";
+                    ApplyHidHide();
+                    Changed?.Invoke();
+                }
+                lock (_stateLock)
+                    _hud = state;
+
+                var profile = _config.ActiveProfile;
+                bool xboxMode = XboxModeActive;
+                SyncVirtualPad(xboxMode);
+                _mapper.Map(state, profile, _xbox, xboxMode && _xbox != null);
+                WriteOutput(pad, state, profile, force: firstReport);
+            }
+
+            bool manuallyDisconnected = _disconnectRequested || _connectionPaused;
+            _disconnectRequested = false;
+            SyncVirtualPad(false);
+            pad.Close();
+            _mapper.ResetTransient();
+            if (manuallyDisconnected)
+                SetOffline("Disconnected", "Press Connect to resume", padName);
+            else
+                SetOffline("Waiting for a controller…", $"{padName} disconnected");
         }
 
         private void PollGenericController(GenericHidPad pad)
         {
-            using (pad)
-            {
-                PollGenericControllerCore(pad);
-            }
-        }
-
-        private void PollGenericControllerCore(GenericHidPad pad)
-        {
+            string ids = $"{pad.VendorId:X4}:{pad.ProductId:X4}";
             if (!pad.TryOpen())
             {
-                SetGenericDisconnectedStatus(
-                    $"GAMEPAD [{pad.VendorId:X4}:{pad.ProductId:X4}] LOCKED!",
-                    "CLOSE OTHER CONTROLLER TOOLS AND RETRY");
+                SyncVirtualPad(false);
+                SetOffline($"{pad.Name} is in use", $"Close other controller tools and retry · {ids}", pad.Name);
                 Thread.Sleep(1000);
                 return;
             }
 
             IsConnected = false;
-            StatusText = $"{pad.Name.ToUpperInvariant()} DETECTED [{pad.VendorId:X4}:{pad.ProductId:X4}]";
-            ConnText = "UNIVERSAL HID // WAITING FOR INPUT";
+            DeviceName = pad.Name;
+            StatusText = "Connecting…";
+            DetailText = $"HID gamepad · waiting for input · {ids}";
             Changed?.Invoke();
 
             var buffer = new byte[Math.Max(128, pad.InputBufferSize)];
-            while (_running && UniversalModeActive && !_disconnectRequested && !_connectRequested && !_connectionPaused)
+            while (_running && XboxModeActive && !_disconnectRequested && !_connectRequested && !_connectionPaused)
             {
                 if (!pad.TryRead(buffer, out int bytesRead))
                     break;
@@ -337,58 +336,125 @@ namespace DualSenseApp.Engine
                 if (!IsConnected)
                 {
                     IsConnected = true;
-                    StatusText = $"{pad.Name.ToUpperInvariant()} LINKED [{pad.VendorId:X4}:{pad.ProductId:X4}]";
-                    ConnText = $"UNIVERSAL HID // {(state.Bluetooth ? "BLUETOOTH" : "USB")} → XBOX VIRTUAL";
+                    StatusText = "Connected";
+                    DetailText = $"HID gamepad · {(state.Bluetooth ? "Bluetooth" : "USB")} · {ids}";
                     Changed?.Invoke();
                 }
 
                 lock (_stateLock)
                     _hud = state;
-                var profile = _config.ActiveProfile;
-                _mapper.Map(state, profile, _xbox, xboxMode: true);
+                SyncVirtualPad(true);
+                _mapper.Map(state, _config.ActiveProfile, _xbox, xboxMode: _xbox != null);
             }
 
             bool manuallyDisconnected = _disconnectRequested || _connectionPaused;
             _disconnectRequested = false;
-            IsConnected = false;
-            StatusText = manuallyDisconnected ? "DISCONNECTED BY USER" : "WAITING FOR UNIVERSAL HID GAMEPAD...";
-            ConnText = manuallyDisconnected
-                ? "PRESS CONNECT TO RESUME"
-                : "UNIVERSAL HID // LINK OFFLINE";
-            lock (_stateLock)
-                _hud = new PadState();
+            SyncVirtualPad(false);
             pad.Close();
             _mapper.ResetTransient();
+            if (manuallyDisconnected)
+                SetOffline("Disconnected", "Press Connect to resume", pad.Name);
+            else
+                SetOffline("Waiting for a gamepad…", $"{pad.Name} disconnected");
+        }
+
+        /// <summary>
+        /// Plugs the virtual Xbox 360 pad in only while a physical controller is
+        /// linked and an Xbox output mode is on, so games never see an idle
+        /// "phantom" Xbox controller in PlayStation mode or with no pad connected.
+        /// </summary>
+        private void SyncVirtualPad(bool wanted)
+        {
+            if (wanted == (_xbox != null))
+                return;
+
+            if (wanted)
+            {
+                lock (_vigemLock)
+                {
+                    if (_vigem == null)
+                        return;
+                    try
+                    {
+                        var xbox = _vigem.CreateXbox360Controller();
+                        xbox.AutoSubmitReport = false;
+                        xbox.FeedbackReceived += (_, e) =>
+                        {
+                            _rumbleLeft = e.LargeMotor;
+                            _rumbleRight = e.SmallMotor;
+                        };
+                        xbox.Connect();
+                        _xbox = xbox;
+                        VirtualPadConnected = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLog.Write("Virtual pad connect", ex);
+                        _xbox = null;
+                    }
+                }
+            }
+            else
+            {
+                var xbox = _xbox;
+                _xbox = null;
+                VirtualPadConnected = false;
+                _rumbleLeft = _rumbleRight = 0;
+                try { xbox?.ResetReport(); xbox?.SubmitReport(); } catch { }
+                try { xbox?.Disconnect(); } catch { }
+                try { (xbox as IDisposable)?.Dispose(); } catch { }
+            }
             Changed?.Invoke();
         }
 
-        private void SetGenericDisconnectedStatus(string status, string connection)
+        private void SetOffline(string status, string detail, string? deviceName = null)
         {
+            bool changed = IsConnected || StatusText != status || DetailText != detail;
             IsConnected = false;
             StatusText = status;
-            ConnText = connection;
+            DetailText = detail;
+            DeviceName = deviceName ?? "No controller";
             lock (_stateLock)
+            {
+                if (_hud.Valid)
+                    changed = true;
                 _hud = new PadState();
-            Changed?.Invoke();
+            }
+            if (changed)
+                Changed?.Invoke();
         }
 
-        private void WriteOutput(SonyPad pad, PadState state, PadProfile profile)
+        /// <summary>
+        /// Sends LED / rumble / adaptive-trigger state only when something changed
+        /// (plus a slow refresh), instead of on every input report. Constant output
+        /// at input rate saturates Bluetooth and adds latency.
+        /// </summary>
+        private void WriteOutput(SonyPad pad, PadState state, PadProfile profile, bool force)
         {
             var color = Color.FromArgb(Volatile.Read(ref _lightbarArgb));
+            byte left = ScaleRumble(_rumbleLeft, profile);
+            byte right = ScaleRumble(_rumbleRight, profile);
+            int hash = HashCode.Combine(left, right, color.ToArgb(), profile.TriggerPresetL, profile.TriggerPresetR, state.Bluetooth);
+            long now = Environment.TickCount64;
+            if (!force && hash == _lastOutputHash && now - _lastOutputTick < OutputRefreshMs)
+                return;
+
+            _lastOutputHash = hash;
+            _lastOutputTick = now;
             try
             {
                 if (state.Kind == SonyPadKind.DualShock4)
                 {
                     pad.TryWrite(DualSenseReports.BuildDs4Output(
-                        state.Bluetooth, _rumbleLeft, _rumbleRight, color.R, color.G, color.B));
+                        state.Bluetooth, left, right, color.R, color.G, color.B));
                 }
                 else
                 {
                     _outSeq++;
                     pad.TryWrite(DualSenseReports.BuildDualSenseOutput(
                         state.Bluetooth,
-                        _rumbleLeft,
-                        _rumbleRight,
+                        left,
+                        right,
                         color.R, color.G, color.B,
                         profile.TriggerPresetL,
                         profile.TriggerPresetR,
@@ -396,6 +462,13 @@ namespace DualSenseApp.Engine
                 }
             }
             catch { }
+        }
+
+        private static byte ScaleRumble(byte value, PadProfile profile)
+        {
+            if (!profile.VibrationEnabled || value == 0)
+                return 0;
+            return (byte)Math.Clamp(value * profile.VibrationIntensity / 100, 0, 255);
         }
 
         public void SetLightbarColor(Color color)

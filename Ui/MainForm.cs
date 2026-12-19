@@ -1,6 +1,6 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
 using DualSenseApp.Config;
 using DualSenseApp.Engine;
 using DualSenseApp.Hid;
@@ -12,265 +12,1137 @@ namespace DualSenseApp.Ui
 {
     public sealed class MainForm : Form
     {
+        // Logical layout (96 DPI). Everything is drawn in these units and scaled.
+        private const int W = 1060;
+        private const int H = 700;
+        private const int SidebarW = 224;
+        private const int ContentX = 252;
+        private const int ContentW = 780;
+        private const int ContentRight = ContentX + ContentW;
+        private const int TitleH = 56;
+        private const int ColW = 378;
+        private const int Col2X = ContentX + ColW + 24;
+
+        private const string WebsiteUrl = "https://kirito1337.org/";
+        private const string DiscordUrl = "https://discord.gg/4sgq9Y5BuY";
+        private const string GitHubUrl = "https://github.com/Kirito1337x";
+        private const string YouTubeUrl = "https://www.youtube.com/@Kirito1337x";
+
+        private static readonly string[] PageTitles = { "Dashboard", "Controller settings", "Drivers & app" };
+        private static readonly string[] ModeNames = { "PlayStation", "Xbox 360" };
+        private static readonly string[] ModeDescriptions =
+        {
+            "No virtual pad: games see your controller exactly as it is.",
+            "Shows up as an Xbox 360 pad through ViGEmBus. Also works with any other USB or Bluetooth gamepad."
+        };
+        private static readonly TouchpadMode[] TouchpadOrder = { TouchpadMode.Off, TouchpadMode.Button, TouchpadMode.Mouse };
+
         private readonly AppConfig _config;
         private readonly ControllerEngine _engine;
         private readonly ProfileWatcher _profiles;
-        private readonly System.Windows.Forms.Timer _hudTimer = new();
+        private readonly System.Windows.Forms.Timer _timer = new();
+        private readonly TrayService _tray;
+        private readonly LogoWidget _sidebarLogo = new() { Bounds = new Rectangle(18, 18, 42, 42) };
+        private readonly LogoWidget _aboutLogo = new() { Bounds = new Rectangle(ContentX + 24, 516 + 24, 112, 112) };
+        private readonly bool _isWindows11 = Environment.OSVersion.Version.Build >= 22000;
+
+        private readonly List<Widget> _chrome = new();
+        private readonly List<Widget> _sidebar = new();
+        private readonly List<Widget>[] _pages = { new(), new(), new() };
 
         private HotkeyService? _hotkeys;
-        private TrayService? _tray;
         private bool _reallyExit;
-        private bool _draggingVibration;
-        private Rectangle _hoveredButton;
-        private Rectangle _flashingButton;
-        private float _hoverGlow;
-        private float _clickFlash;
-        private float _glowPhase;
+        private bool _startHidden;
+        private float _scale = 1f;
+        private int _page;
+        private Widget? _hover;
+        private Widget? _pressed;
+        private long _hoverSince;
+        private bool _tooltipShown;
         private PadState _pad = new();
-        private int _lastBatteryPercent;
-        private bool _lastBatteryCharging;
-        private bool _hasBatteryReading;
-        private Bitmap? _bgImage;
-        private string? _bgImagePath;
+        private int _padHash;
+        private string _statusSignature = "";
+        private bool _hidHideInstalled;
+        private long _lastHidHideCheck;
 
-        private readonly Font _fontTitle = new("Segoe UI", 12f, FontStyle.Bold);
-        private readonly Font _fontSmall = new("Consolas", 8f, FontStyle.Bold);
-        private readonly Font _fontSub = new("Segoe UI", 9f, FontStyle.Bold);
-        private readonly Font _fontSymbol = new("Segoe UI Symbol", 10f, FontStyle.Bold);
-        private readonly Font _fontLarge = new("Segoe UI", 14f, FontStyle.Bold);
+        // Rendering: cached background + cached UI layer, composited with the animated effect every frame.
+        private readonly EffectLayer _effects = new(W, H);
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private readonly List<(RectangleF Rect, float Radius)> _cards = new();
+        private long _lastEffectMs;
+        private Bitmap? _background;
+        private Theme? _backgroundTheme;
+        private Bitmap? _uiLayer;
+        private bool _uiDirty = true;
 
-        // Header buttons - TOP RIGHT CORNER
-        private readonly Rectangle _rectClose = new(850, 12, 40, 32);
-        private readonly Rectangle _rectMin = new(802, 12, 40, 32);
-        private readonly Rectangle _rectGitHub = new(320, 12, 100, 32);
-        private readonly Rectangle _rectYouTube = new(430, 12, 120, 32);
-        private readonly Rectangle _rectThemeBtn = new(560, 12, 230, 32);
+        // Open drop-down list (drawn above everything).
+        private DropdownWidget? _openDropdown;
+        private int _popupHover = -1;
+        private bool _swallowMouseUp;
 
-        // Main status panel
-        private readonly Rectangle _rectStatus = new(24, 54, 852, 80);
-        private readonly Rectangle _rectConnection = new(544, 50, 140, 56);
-        private readonly Rectangle _rectLed = new(698, 50, 150, 56);
-
-        // Mode button - LARGE
-        private readonly Rectangle _rectModeBtn = new(24, 144, 852, 60);
-
-        // Driver installation section
-        private readonly Rectangle _rectUnlockBtn = new(24, 214, 210, 38);
-        private readonly Rectangle _rectHidHideBtn = new(242, 214, 210, 38);
-        private readonly Rectangle _rectInstallVigem = new(460, 214, 210, 38);
-        private readonly Rectangle _rectBattery = new(678, 214, 198, 38);
-
-        // Profile & Trigger controls
-        private readonly Rectangle _rectProfile = new(24, 262, 420, 38);
-        private readonly Rectangle _rectTrigL = new(452, 262, 100, 38);
-        private readonly Rectangle _rectTrigR = new(560, 262, 100, 38);
-        private readonly Rectangle _rectVibToggle = new(668, 262, 208, 38);
-
-        // Stick Sensitivity section
-        private readonly Rectangle _rectStickLLabel = new(24, 310, 250, 24);
-        private readonly Rectangle _rectStickLSlider = new(24, 336, 560, 32);
-        private readonly Rectangle _rectStickRLabel = new(592, 310, 250, 24);
-        private readonly Rectangle _rectStickRSlider = new(592, 336, 284, 32);
-
-        // Deadzone & Vibration section
-        private readonly Rectangle _rectDeadzoneLabel = new(24, 378, 250, 24);
-        private readonly Rectangle _rectDeadzoneSlider = new(24, 404, 560, 32);
-        private readonly Rectangle _rectVibrationLabel = new(592, 378, 250, 24);
-        private readonly Rectangle _rectVibrationSlider = new(592, 404, 284, 32);
-
-        // Touchpad & Startup section
-        private readonly Rectangle _rectTouchpadMode = new(24, 446, 560, 38);
-        private readonly Rectangle _rectStartup = new(592, 446, 284, 38);
-
-        // Controller display area - LARGE for input visualization
-        private readonly Rectangle _rectInputDisplay = new(24, 494, 852, 380);
-
-        // Stats/Info section bottom
-        private readonly Rectangle _rectControllerInfo = new(24, 884, 852, 96);
-
-        public MainForm()
+        public MainForm(bool startMinimized = false)
         {
             _config = ConfigStore.Load();
             _engine = new ControllerEngine(_config);
             _profiles = new ProfileWatcher(_config);
-            InitializeWindow();
-            ApplyThemeAccent();
-            _engine.Changed += OnEngineChanged;
-            _profiles.ProfileApplied += _ =>
-            {
-                _engine.XboxModeActive = _config.ActiveProfile.XboxMode;
-                _engine.UniversalModeActive = _config.ActiveProfile.UniversalMode;
-                _engine.SetLightbarColor(_config.ResolveLightbar(_engine.LightbarFallback));
-                ConfigStore.Save(_config);
-                BeginInvokeInvalidate();
-            };
-            _profiles.Start();
-            HidHideService.Apply(false, null);
-            _engine.ApplyHidHide();
-            _engine.Start();
-        }
+            _hidHideInstalled = HidHideService.Installed;
 
-        private void ShowLedColorPicker()
-        {
-            using var picker = new LedColorForm(CurrentTheme, _config.ResolveLightbar(_engine.LightbarFallback));
-            picker.ColorChanged += color =>
-            {
-                var profile = _config.ActiveProfile;
-                profile.LightbarR = color.R;
-                profile.LightbarG = color.G;
-                profile.LightbarB = color.B;
-                _engine.SetLightbarColor(color);
-                Invalidate();
-            };
-            picker.ShowDialog(this);
-            ConfigStore.Save(_config);
-        }
-
-        private void InitializeWindow()
-        {
-            Text = "DS4Kiri // NEURAL LINK [by Kirito1337x]";
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-            Size = new Size(900, 1000);
-            FormBorderStyle = FormBorderStyle.None;  // Keeps round corners
+            Text = "DS4Kiri";
+            Icon = LoadAppIcon();
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
+            MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            DoubleBuffered = true;
-            BackColor = CurrentTheme.BgDark;
+            KeyPreview = true;
+            _effects.SetTheme(CurrentTheme);
+            BackColor = CurrentTheme.Background;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            UpdateScale();
 
+            BuildChrome();
+            BuildSidebar();
+            BuildDashboard();
+            BuildSettings();
+            BuildSystem();
 
-
-
-            using var path = CreateChamferRect(new Rectangle(0, 0, Width, Height), 18);
-            Region = new Region(path);
-
-            _hudTimer.Interval = 33;
-            _hudTimer.Tick += (_, _) =>
+            _tray = new TrayService(this, Icon, CycleMode, CycleProfile, ExitApp);
+            if (startMinimized)
             {
-                _glowPhase += 0.16f;
-                _hoverGlow = _hoveredButton.IsEmpty
-                    ? Math.Max(0f, _hoverGlow - 0.16f)
-                    : Math.Min(1f, _hoverGlow + 0.16f);
-                _clickFlash = Math.Max(0f, _clickFlash - 0.10f);
-                if (_clickFlash == 0f)
-                    _flashingButton = Rectangle.Empty;
+                if (_config.MinimizeToTray)
+                    _startHidden = true;
+                else
+                    WindowState = FormWindowState.Minimized;
+            }
 
-                _pad = _engine.Snapshot();
-                if (_pad.Valid)
-                {
-                    if (_pad.Kind == SonyPadKind.Generic)
-                    {
-                        _lastBatteryPercent = 0;
-                        _lastBatteryCharging = false;
-                        _hasBatteryReading = false;
-                    }
-                    else
-                    {
-                        _lastBatteryPercent = Math.Clamp(_pad.BatteryPercent, 0, 100);
-                        _lastBatteryCharging = _pad.Charging;
-                        _hasBatteryReading = true;
-                    }
-                }
-                Invalidate();
-            };
-            _hudTimer.Start();
+            RefreshLightbar();
+            _profiles.ProfileApplied += _ => ApplyActiveProfile();
+            _profiles.Start();
+            _engine.Start();
+            _engine.ApplyHidHide();
 
-            Load += (_, _) =>
-            {
-                _hotkeys = new HotkeyService(Handle);
-                _hotkeys.Register(_config.Hotkeys);
-                _tray = new TrayService(this, ToggleXbox, CycleProfile, ExitApp);
-            };
+            // The exe may have moved since "start with Windows" was turned on.
+            if (_config.StartWithWindows && !StartupService.IsRegisteredForThisExe())
+                StartupService.Apply(true);
+
+            _timer.Interval = 16;
+            _timer.Tick += (_, _) => Tick();
+            _timer.Start();
             FormClosing += OnAppClosing;
+            Deactivate += (_, _) => CloseDropdown();
+        }
+
+        private Theme CurrentTheme => Theme.All[Math.Clamp(_config.ThemeIndex, 0, Theme.All.Length - 1)];
+
+        private IEnumerable<Widget> ActiveWidgets =>
+            _chrome.Concat(_sidebar).Concat(_pages[_page]).Where(w => w.Visible);
+
+        // ── Window plumbing ────────────────────────────────────────────────
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int WS_MINIMIZEBOX = 0x00020000;
+                const int WS_SYSMENU = 0x00080000;
+                const int CS_DROPSHADOW = 0x00020000;
+                var cp = base.CreateParams;
+                cp.Style |= WS_MINIMIZEBOX | WS_SYSMENU; // taskbar click minimizes/restores
+                cp.ClassStyle |= CS_DROPSHADOW;
+                return cp;
+            }
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_startHidden)
+            {
+                _startHidden = false;
+                if (!IsHandleCreated)
+                    CreateHandle();
+                value = false;
+            }
+            base.SetVisibleCore(value);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            _hotkeys?.Register(_config.Hotkeys);
+            _hotkeys?.Dispose();
+            _hotkeys = new HotkeyService(Handle);
+            _hotkeys.Register(_config.Hotkeys);
+            ApplyWindowFrame();
         }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            _hotkeys?.Dispose();
+            _hotkeys = null;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            UpdateScale();
+            Redraw();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape)
+                CloseDropdown();
+        }
+
+        private void UpdateScale()
+        {
+            float dpi = DeviceDpi / 96f;
+            Rectangle work = Screen.FromPoint(IsHandleCreated ? Bounds.Location : Cursor.Position).WorkingArea;
+            float fit = Math.Min((work.Width - 24) / (float)W, (work.Height - 24) / (float)H);
+            _scale = Math.Max(0.5f, Math.Min(dpi, fit));
+            var size = new Size((int)Math.Round(W * _scale), (int)Math.Round(H * _scale));
+            // Fixed-size window: lock min/max so Aero Snap or Win+Up cannot stretch it.
+            MinimumSize = Size.Empty;
+            MaximumSize = Size.Empty;
+            ClientSize = size;
+            MinimumSize = Size;
+            MaximumSize = Size;
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible)
+            {
+                _sidebarLogo.Replay();
+                _aboutLogo.Replay();
+            }
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (WindowState == FormWindowState.Maximized)
+                WindowState = FormWindowState.Normal;
+        }
+
+        private void ApplyWindowFrame()
+        {
+            if (!_isWindows11)
+                return;
+            try
+            {
+                int round = 2; // DWMWCP_ROUND
+                NativeMethods.DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int));
+                // With effects on, the app draws its own animated border instead (DWMWA_COLOR_NONE).
+                Color b = CurrentTheme.Border;
+                int colorRef = _config.EffectsEnabled ? unchecked((int)0xFFFFFFFE) : b.R | (b.G << 8) | (b.B << 16);
+                NativeMethods.DwmSetWindowAttribute(Handle, 34, ref colorRef, sizeof(int));
+            }
+            catch { }
+        }
+
+        private Point ToLogical(Point p) => new((int)(p.X / _scale), (int)(p.Y / _scale));
 
         protected override void WndProc(ref Message m)
         {
             const int WM_NCHITTEST = 0x0084;
+            const int HTCLIENT = 1;
             const int HTCAPTION = 2;
 
             if (m.Msg == WM_NCHITTEST)
             {
                 base.WndProc(ref m);
-                Point clientPos = PointToClient(Cursor.Position);
-
-                // Check if mouse is over any interactive control area
-                if (IsOverInteractiveArea(clientPos))
+                if (m.Result == (IntPtr)HTCLIENT)
                 {
-                    return; // Let Windows handle it normally
+                    Point p = ToLogical(PointToClient(Cursor.Position));
+                    if (_openDropdown != null)
+                        return; // clicks close the list instead of dragging the window
+                    bool overWidget = ActiveWidgets.Any(w => w.HitTest(p));
+                    bool dragZone = p.X < SidebarW || p.Y < TitleH;
+                    if (!overWidget && dragZone)
+                        m.Result = (IntPtr)HTCAPTION;
                 }
-
-                // Allow dragging from any non-interactive area
-                m.Result = (IntPtr)HTCAPTION;
                 return;
             }
 
             if (m.Msg == NativeMethods.WmHotkey)
             {
                 int id = m.WParam.ToInt32();
-                if (id == HotkeyService.IdToggleXbox) ToggleXbox();
+                if (id == HotkeyService.IdToggleXbox) CycleMode();
                 else if (id == HotkeyService.IdCycleProfile) CycleProfile();
+            }
+            else if (m.Msg == NativeMethods.WmShowInstance && NativeMethods.WmShowInstance != 0)
+            {
+                _tray.Restore();
             }
 
             base.WndProc(ref m);
         }
 
-        private bool IsOverInteractiveArea(Point p)
+        // ── Building the UI ────────────────────────────────────────────────
+
+        private void BuildChrome()
         {
-            // All interactive button/slider rectangles
-            if (_rectClose.Contains(p)) return true;
-            if (_rectMin.Contains(p)) return true;
-            if (_rectGitHub.Contains(p)) return true;
-            if (_rectYouTube.Contains(p)) return true;
-            if (_rectConnection.Contains(p)) return true;
-            if (_rectLed.Contains(p)) return true;
-            if (_rectThemeBtn.Contains(p)) return true;
-            if (_rectModeBtn.Contains(p)) return true;
-            if (_rectUnlockBtn.Contains(p)) return true;
-            if (_rectHidHideBtn.Contains(p)) return true;
-            if (_rectInstallVigem.Contains(p)) return true;
-            if (_rectProfile.Contains(p)) return true;
-            if (_rectTrigL.Contains(p)) return true;
-            if (_rectTrigR.Contains(p)) return true;
-            if (_rectVibToggle.Contains(p)) return true;
-            if (_rectStickLSlider.Contains(p)) return true;
-            if (_rectStickRSlider.Contains(p)) return true;
-            if (_rectDeadzoneSlider.Contains(p)) return true;
-            if (_rectVibrationSlider.Contains(p)) return true;
-            if (_rectTouchpadMode.Contains(p)) return true;
-            if (_rectStartup.Contains(p)) return true;
-
-            return false;
-        }
-
-        private AnimeTheme CurrentTheme => AnimeTheme.All[Math.Clamp(_config.ThemeIndex, 0, AnimeTheme.All.Length - 1)];
-
-        private void ApplyThemeAccent()
-        {
-            var t = CurrentTheme;
-            BackColor = t.BgDark;
-            _engine.LightbarFallback = t.PrimaryNeon;
-        }
-
-        private void OnEngineChanged() => BeginInvokeInvalidate();
-
-        private void BeginInvokeInvalidate()
-        {
-            if (IsDisposed || !IsHandleCreated)
-                return;
-            try
+            _chrome.Add(new ButtonWidget
             {
-                BeginInvoke(() =>
+                Bounds = new Rectangle(W - 92, 0, 46, 36),
+                Icon = Gfx.IconMinimize, IconSize = 10, Radius = 0,
+                Style = ButtonStyle.Subtle, Tooltip = "Minimize",
+                Click = () => WindowState = FormWindowState.Minimized
+            });
+            _chrome.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(W - 46, 0, 46, 36),
+                Icon = Gfx.IconClose, IconSize = 10, Radius = 0,
+                Style = ButtonStyle.WindowClose,
+                TooltipWhen = () => _config.MinimizeToTray ? "Close to tray" : "Exit",
+                Click = Close
+            });
+        }
+
+        private void BuildSidebar()
+        {
+            _sidebar.Add(_sidebarLogo);
+            string[] icons = { Gfx.IconHome, Gfx.IconSettings, Gfx.IconDrivers };
+            for (int i = 0; i < PageTitles.Length; i++)
+            {
+                int index = i;
+                _sidebar.Add(new NavWidget
                 {
-                    if (!IsDisposed)
-                        Invalidate();
+                    Bounds = new Rectangle(12, 96 + i * 44, SidebarW - 24, 40),
+                    Icon = icons[i],
+                    Text = i == 1 ? "Settings" : PageTitles[i],
+                    Selected = () => _page == index,
+                    Click = () => ShowPage(index)
                 });
             }
-            catch { }
+
+            var links = new (string Tip, string Url, Action<Graphics, RectangleF, Color> Draw, Color? Color)[]
+            {
+                ("Website · kirito1337.org", WebsiteUrl, Gfx.DrawWebsite, null),
+                ("Discord server", DiscordUrl, Gfx.DrawDiscord, Gfx.DiscordBlurple),
+                ("GitHub", GitHubUrl, Gfx.DrawGitHub, null),
+                ("YouTube", YouTubeUrl, Gfx.DrawYouTube, Color.White),
+            };
+            for (int i = 0; i < links.Length; i++)
+            {
+                var link = links[i];
+                _sidebar.Add(new ButtonWidget
+                {
+                    Bounds = new Rectangle(16 + i * 48, H - 58, 40, 40),
+                    DrawIcon = link.Draw,
+                    IconColor = link.Color,
+                    IconSize = 20,
+                    Style = ButtonStyle.Subtle,
+                    Tooltip = link.Tip,
+                    Click = () => OpenLink(link.Url)
+                });
+            }
+        }
+
+        private Rectangle HeroCard => new(ContentX, 72, ContentW, 128);
+        private Rectangle ModeCard => new(ContentX, 216, 500, 132);
+        private Rectangle ProfileCard => new(ContentX + 516, 216, ContentW - 516, 132);
+        private Rectangle LiveCard => new(ContentX, 364, ContentW, 312);
+
+        private void BuildDashboard()
+        {
+            var page = _pages[0];
+            var hero = HeroCard;
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(hero.Right - 24 - 140, hero.Y + 44, 140, 40),
+                Text = () => _engine.IsPausedByUser ? "Connect" : "Disconnect",
+                StyleWhen = () => _engine.IsPausedByUser ? ButtonStyle.Primary : ButtonStyle.Secondary,
+                IconWhen = () => _engine.IsPausedByUser ? Gfx.IconPlug : Gfx.IconPause,
+                Click = () =>
+                {
+                    if (_engine.IsPausedByUser) _engine.Connect();
+                    else _engine.Disconnect();
+                }
+            });
+
+            var mode = ModeCard;
+            page.Add(new SegmentedWidget
+            {
+                Bounds = new Rectangle(mode.X + 20, mode.Bottom - 16 - 36, mode.Width - 40, 36),
+                Options = ModeNames,
+                Get = () => (int)_engine.Mode,
+                Set = i => SetMode((OutputMode)i)
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(mode.Right - 20 - 120, mode.Y + 14, 120, 28),
+                Text = () => "Install driver",
+                Icon = Gfx.IconWarning,
+                IconColor = Theme.Warning,
+                FontSize = 12, IconSize = 12,
+                Style = ButtonStyle.Subtle,
+                VisibleWhen = () => _engine.Mode != OutputMode.PlayStation && !_engine.VigemInstalled,
+                Tooltip = "ViGEmBus is needed for this mode",
+                Click = () => ShowPage(2)
+            });
+
+            var profile = ProfileCard;
+            page.Add(ProfileDropdown(new Rectangle(profile.X + 20, profile.Y + 52, profile.Width - 40, 40)));
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(profile.Right - 20 - 30 - 6 - 30, profile.Y + 12, 30, 30),
+                Icon = Gfx.IconSave, IconSize = 13, Style = ButtonStyle.Subtle,
+                Tooltip = "Save profile as…",
+                Click = SaveProfileAs
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(profile.Right - 20 - 30, profile.Y + 12, 30, 30),
+                Icon = Gfx.IconDelete, IconSize = 13, Style = ButtonStyle.Subtle,
+                TooltipWhen = () => _config.Profiles.Count > 1 ? "Delete this profile" : "The last profile cannot be deleted",
+                EnabledWhen = () => _config.Profiles.Count > 1,
+                Click = DeleteActiveProfile
+            });
+        }
+
+        private DropdownWidget ProfileDropdown(Rectangle bounds) => new()
+        {
+            Bounds = bounds,
+            Text = () => _config.ActiveProfile.Name,
+            Items = () => _config.Profiles.Select(p => p.Name).ToList(),
+            SelectedIndex = ProfileIndex,
+            Select = SelectProfile,
+            Open = OpenDropdown,
+            Tooltip = "Choose a profile"
+        };
+
+        private Rectangle SticksCard => new(ContentX, 72, ColW, 256);
+        private Rectangle VibrationCard => new(ContentX, 344, ColW, 156);
+        private Rectangle LightbarCard => new(ContentX, 516, ColW, 160);
+        private Rectangle TriggersCard => new(Col2X, 72, ColW, 212);
+        private Rectangle TouchpadCard => new(Col2X, 300, ColW, 200);
+        private Rectangle ShortcutsCard => new(Col2X, 516, ColW, 160);
+
+        private void BuildSettings()
+        {
+            var page = _pages[1];
+            PadProfile P() => _config.ActiveProfile;
+
+            // Profile picker in the title bar.
+            page.Add(ProfileDropdown(new Rectangle(724, 12, 196, 34)));
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(926, 13, 32, 32),
+                Icon = Gfx.IconSave, IconSize = 13, Style = ButtonStyle.Subtle,
+                Tooltip = "Save profile as…", Click = SaveProfileAs
+            });
+
+            var sticks = SticksCard;
+            page.Add(Slider(sticks, 52, "Left stick sensitivity", 10, 150, 100,
+                () => P().StickSensitivityL, v => P().StickSensitivityL = v));
+            page.Add(Slider(sticks, 116, "Right stick sensitivity", 10, 150, 100,
+                () => P().StickSensitivityR, v => P().StickSensitivityR = v));
+            page.Add(Slider(sticks, 180, "Deadzone", 0, 25, 6,
+                () => P().DeadzonePercent, v => P().DeadzonePercent = v));
+
+            var vib = VibrationCard;
+            page.Add(new ToggleWidget
+            {
+                Bounds = new Rectangle(vib.X + 20, vib.Y + 46, vib.Width - 40, 34),
+                Label = "Vibration",
+                Get = () => P().VibrationEnabled,
+                Set = v => { P().VibrationEnabled = v; Save(); }
+            });
+            var intensity = Slider(vib, 92, "Intensity", 0, 150, 100,
+                () => P().VibrationIntensity, v => P().VibrationIntensity = v);
+            intensity.EnabledWhen = () => P().VibrationEnabled;
+            page.Add(intensity);
+
+            var light = LightbarCard;
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(light.Right - 20 - 136, light.Y + 76, 136, 34),
+                Text = () => "Choose color",
+                Icon = Gfx.IconColor,
+                Style = ButtonStyle.Primary,
+                Click = ShowLedColorPicker
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(light.Right - 20 - 136, light.Y + 116, 136, 30),
+                Text = () => "Match accent",
+                FontSize = 12,
+                Style = ButtonStyle.Subtle,
+                EnabledWhen = () => P().LightbarR >= 0,
+                Tooltip = "Use the app's accent color for the light bar",
+                Click = () =>
+                {
+                    P().LightbarR = P().LightbarG = P().LightbarB = -1;
+                    RefreshLightbar();
+                    Save();
+                }
+            });
+
+            var trig = TriggersCard;
+            string[] presets = Enum.GetNames<TriggerPreset>();
+            page.Add(new SegmentedWidget
+            {
+                Bounds = new Rectangle(trig.X + 20, trig.Y + 72, trig.Width - 40, 34),
+                Options = presets,
+                Get = () => (int)P().TriggerPresetL,
+                Set = i => { P().TriggerPresetL = (TriggerPreset)i; Save(); }
+            });
+            page.Add(new SegmentedWidget
+            {
+                Bounds = new Rectangle(trig.X + 20, trig.Y + 146, trig.Width - 40, 34),
+                Options = presets,
+                Get = () => (int)P().TriggerPresetR,
+                Set = i => { P().TriggerPresetR = (TriggerPreset)i; Save(); }
+            });
+
+            var touch = TouchpadCard;
+            page.Add(new SegmentedWidget
+            {
+                Bounds = new Rectangle(touch.X + 20, touch.Y + 72, touch.Width - 40, 34),
+                Options = new[] { "Off", "Button", "Mouse" },
+                Get = () => Math.Max(0, Array.IndexOf(TouchpadOrder, P().TouchpadMode)),
+                Set = i => { P().TouchpadMode = TouchpadOrder[i]; Save(); }
+            });
+            page.Add(new SegmentedWidget
+            {
+                Bounds = new Rectangle(touch.X + 20, touch.Y + 146, touch.Width - 40, 34),
+                Options = new[] { "Back / Select", "Guide / Home" },
+                Get = () => (int)P().TouchpadClick,
+                Set = i => { P().TouchpadClick = (TouchpadClick)i; Save(); },
+                VisibleWhen = () => P().TouchpadMode == TouchpadMode.Button
+            });
+        }
+
+        private SliderWidget Slider(Rectangle card, int y, string label, int min, int max, int def, Func<int> get, Action<int> set)
+            => new()
+            {
+                Bounds = new Rectangle(card.X + 20, card.Y + y, card.Width - 40, 52),
+                Label = label,
+                Min = min,
+                Max = max,
+                DefaultValue = def,
+                Get = get,
+                Set = set,
+                Committed = Save
+            };
+
+        private Rectangle VigemCard => new(ContentX, 72, ColW, 150);
+        private Rectangle HidHideCard => new(ContentX, 238, ColW, 262);
+        private Rectangle AppCard => new(Col2X, 72, ColW, 206);
+        private Rectangle AppearanceCard => new(Col2X, 294, ColW, 206);
+        private Rectangle AboutCard => new(ContentX, 516, ContentW, 160);
+
+        private void BuildSystem()
+        {
+            var page = _pages[2];
+
+            var vigem = VigemCard;
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(vigem.X + 20, vigem.Bottom - 20 - 36, 170, 36),
+                Text = () => _engine.IsInstalling ? "Installing…" : "Install ViGEmBus",
+                Icon = Gfx.IconDownload,
+                Style = ButtonStyle.Primary,
+                VisibleWhen = () => !_engine.VigemInstalled,
+                EnabledWhen = () => !_engine.IsInstalling,
+                Click = () => _ = InstallDriversAsync(vigem: true, hidHide: false)
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(vigem.X + 200, vigem.Bottom - 20 - 36, 130, 36),
+                Text = () => "Check again",
+                Icon = Gfx.IconRefresh,
+                Style = ButtonStyle.Secondary,
+                VisibleWhen = () => !_engine.VigemInstalled,
+                EnabledWhen = () => !_engine.IsInstalling,
+                Click = () => _engine.TryInitVigem()
+            });
+
+            var hid = HidHideCard;
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(hid.X + 20, hid.Bottom - 20 - 36, 170, 36),
+                Text = () => _engine.IsInstalling ? "Installing…" : "Install HidHide",
+                Icon = Gfx.IconDownload,
+                Style = ButtonStyle.Primary,
+                VisibleWhen = () => !_hidHideInstalled,
+                EnabledWhen = () => !_engine.IsInstalling,
+                Click = () => _ = InstallDriversAsync(vigem: false, hidHide: true)
+            });
+            page.Add(new ToggleWidget
+            {
+                Bounds = new Rectangle(hid.X + 20, hid.Y + 112, hid.Width - 40, 44),
+                Label = "Hide controller from games",
+                Description = "Only in Xbox 360 mode",
+                Get = () => _config.AutoHidHide,
+                Set = v =>
+                {
+                    _config.AutoHidHide = v;
+                    Save();
+                    _engine.ApplyHidHide(forceAdmin: true);
+                },
+                VisibleWhen = () => _hidHideInstalled
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(hid.X + 20, hid.Bottom - 20 - 34, 160, 34),
+                Text = () => "Unhide all",
+                Icon = Gfx.IconRefresh,
+                FontSize = 12,
+                Style = ButtonStyle.Secondary,
+                Tooltip = "Turns hiding off and makes every controller visible again",
+                VisibleWhen = () => _hidHideInstalled,
+                Click = () =>
+                {
+                    _config.AutoHidHide = false;
+                    Save();
+                    HidHideService.ApplyAsync(false, null, forceAdminPrompt: true);
+                }
+            });
+
+            var app = AppCard;
+            page.Add(new ToggleWidget
+            {
+                Bounds = new Rectangle(app.X + 20, app.Y + 46, app.Width - 40, 44),
+                Label = "Start with Windows",
+                Description = "Starts quietly in the tray",
+                Get = () => _config.StartWithWindows,
+                Set = v =>
+                {
+                    _config.StartWithWindows = v;
+                    StartupService.Apply(v);
+                    Save();
+                }
+            });
+            page.Add(new ToggleWidget
+            {
+                Bounds = new Rectangle(app.X + 20, app.Y + 98, app.Width - 40, 44),
+                Label = "Close to tray",
+                Description = "The close button keeps DS4Kiri running",
+                Get = () => _config.MinimizeToTray,
+                Set = v => { _config.MinimizeToTray = v; Save(); }
+            });
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(app.X + 14, app.Bottom - 16 - 32, 190, 32),
+                Text = () => "Open settings folder",
+                Icon = Gfx.IconFolder,
+                FontSize = 12,
+                Style = ButtonStyle.Subtle,
+                Tooltip = ConfigStore.Directory,
+                Click = () => OpenLink(ConfigStore.Directory)
+            });
+
+            page.Add(new ButtonWidget
+            {
+                Bounds = new Rectangle(app.Right - 20 - 128, app.Bottom - 16 - 32, 128, 32),
+                Text = () => "Reset all",
+                Icon = Gfx.IconReset,
+                FontSize = 12,
+                Style = ButtonStyle.Danger,
+                Tooltip = "Restore every setting to its default",
+                Click = ResetAll
+            });
+
+            var look = AppearanceCard;
+            int count = Theme.All.Length;
+            float gap = (look.Width - 40 - 40f * count) / (count - 1);
+            for (int i = 0; i < count; i++)
+            {
+                int index = i;
+                page.Add(new SwatchWidget
+                {
+                    Bounds = new Rectangle(look.X + 20 + (int)(i * (40 + gap)), look.Y + 50, 40, 40),
+                    Color = Theme.All[i].Accent,
+                    Color2 = Theme.All[i].Accent2,
+                    Tooltip = $"{Theme.All[i].Name} · {Theme.All[i].EffectName}",
+                    Selected = () => _config.ThemeIndex == index,
+                    Click = () => SetTheme(index)
+                });
+            }
+            page.Add(new ToggleWidget
+            {
+                Bounds = new Rectangle(look.X + 20, look.Bottom - 16 - 44, look.Width - 40, 44),
+                Label = "Animated effects",
+                Description = "Particles and animated borders",
+                Get = () => _config.EffectsEnabled,
+                Set = v =>
+                {
+                    _config.EffectsEnabled = v;
+                    Save();
+                    ApplyWindowFrame();
+                    Redraw();
+                }
+            });
+
+            page.Add(_aboutLogo);
+
+            var about = AboutCard;
+            var links = new (string Text, string Url, Action<Graphics, RectangleF, Color> Draw, Color? Color)[]
+            {
+                ("Website", WebsiteUrl, Gfx.DrawWebsite, null),
+                ("Discord", DiscordUrl, Gfx.DrawDiscord, Gfx.DiscordBlurple),
+                ("GitHub", GitHubUrl, Gfx.DrawGitHub, null),
+                ("YouTube", YouTubeUrl, Gfx.DrawYouTube, Color.White),
+            };
+            for (int i = 0; i < links.Length; i++)
+            {
+                var link = links[i];
+                page.Add(new ButtonWidget
+                {
+                    Bounds = new Rectangle(about.X + 156 + i * 148, about.Bottom - 24 - 38, 138, 38),
+                    Text = () => link.Text,
+                    DrawIcon = link.Draw,
+                    IconColor = link.Color,
+                    IconSize = 18,
+                    Style = ButtonStyle.Secondary,
+                    Tooltip = link.Url,
+                    Click = () => OpenLink(link.Url)
+                });
+            }
+        }
+
+        // ── Painting ───────────────────────────────────────────────────────
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Everything is painted in OnPaint.
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Size size = ClientSize;
+            if (size.Width <= 0 || size.Height <= 0)
+                return;
+            Graphics g = e.Graphics;
+            var t = CurrentTheme;
+            bool fx = _config.EffectsEnabled;
+
+            EnsureLayers(size, t);
+            if (_uiDirty)
+                RenderUiLayer(t, fx);
+
+            // 1. Cached background (fill + ambient glow).
+            g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+            g.DrawImageUnscaled(_background!, 0, 0);
+
+            Gfx.Setup(g);
+            var state = g.Save();
+            g.ScaleTransform(_scale, _scale);
+
+            // 2. Animated particles behind the (slightly see-through) UI.
+            if (fx)
+            {
+                _effects.DrawAmbient(g, t);
+                _effects.DrawParticles(g, t);
+            }
+
+            // 3. Cached UI layer.
+            g.ResetTransform();
+            g.DrawImageUnscaled(_uiLayer!, 0, 0);
+            g.ScaleTransform(_scale, _scale);
+
+            // 4. Borders (animated with effects on) and the window frame.
+            var shapes = new List<(RectangleF, float)>(_cards);
+            if (fx || !_isWindows11)
+                shapes.Add((new RectangleF(0, 0, W, H), _isWindows11 ? 8 : 0));
+            _effects.DrawBorders(g, t, shapes, fx);
+
+            // 5. Overlays: open list and tooltip.
+            PaintDropdownPopup(g, t);
+            PaintTooltip(g, t);
+            g.Restore(state);
+        }
+
+        private void EnsureLayers(Size size, Theme t)
+        {
+            if (_uiLayer == null || _uiLayer.Size != size)
+            {
+                _uiLayer?.Dispose();
+                _background?.Dispose();
+                _uiLayer = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                _background = null;
+                _uiDirty = true;
+            }
+            if (_background == null || _backgroundTheme != t)
+            {
+                _background?.Dispose();
+                _background = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using var bg = Graphics.FromImage(_background);
+                Gfx.Setup(bg);
+                bg.ScaleTransform(_scale, _scale);
+                _effects.DrawBackground(bg, t, animated: false);
+                _backgroundTheme = t;
+            }
+        }
+
+        private void RenderUiLayer(Theme t, bool fx)
+        {
+            using var g = Graphics.FromImage(_uiLayer!);
+            g.Clear(Color.Transparent);
+            Gfx.Setup(g);
+            g.ScaleTransform(_scale, _scale);
+            _cards.Clear();
+
+            PaintSidebar(g, t, fx);
+            Gfx.Text(g, PageTitles[_page], Gfx.Semibold(24, display: true), t.Text, new RectangleF(ContentX, 12, 440, 38));
+
+            switch (_page)
+            {
+                case 0: PaintDashboard(g, t); break;
+                case 1: PaintSettings(g, t); break;
+                case 2: PaintSystem(g, t); break;
+            }
+
+            foreach (var w in ActiveWidgets)
+                w.Paint(g, t);
+            _uiDirty = false;
+        }
+
+        /// <summary>Marks the UI layer dirty and repaints.</summary>
+        private void Redraw()
+        {
+            _uiDirty = true;
+            Invalidate();
+        }
+
+        private void Card(Graphics g, Rectangle r)
+        {
+            var t = CurrentTheme;
+            Gfx.FillRound(g, r, 16, _config.EffectsEnabled ? t.CardFill : t.Surface);
+            _cards.Add((r, 16));
+        }
+
+        private RectangleF PopupRect()
+        {
+            if (_openDropdown == null)
+                return RectangleF.Empty;
+            var b = _openDropdown.Bounds;
+            int n = Math.Max(1, _openDropdown.Items().Count);
+            float h = n * PopupRowH + 12;
+            float y = b.Bottom + 6;
+            if (y + h > H - 8)
+                y = b.Y - 6 - h;
+            return new RectangleF(b.X, y, Math.Max(b.Width, 200), h);
+        }
+
+        private const int PopupRowH = 36;
+
+        private int PopupIndexAt(Point p)
+        {
+            var r = PopupRect();
+            if (_openDropdown == null || !r.Contains(p))
+                return -1;
+            int i = (int)((p.Y - r.Y - 6) / PopupRowH);
+            return i >= 0 && i < _openDropdown.Items().Count ? i : -1;
+        }
+
+        private void PaintDropdownPopup(Graphics g, Theme t)
+        {
+            if (_openDropdown == null)
+                return;
+            var items = _openDropdown.Items();
+            int selected = _openDropdown.SelectedIndex();
+            var r = PopupRect();
+            Gfx.FillRound(g, new RectangleF(r.X, r.Y + 6, r.Width, r.Height), 14, Theme.WithAlpha(Color.Black, 110));
+            Gfx.FillRound(g, r, 14, Theme.Mix(t.Surface, t.Background, 0.2f));
+            Gfx.StrokeRound(g, r, 14, Theme.WithAlpha(t.Accent, 110));
+            for (int i = 0; i < items.Count; i++)
+            {
+                var row = new RectangleF(r.X + 6, r.Y + 6 + i * PopupRowH, r.Width - 12, PopupRowH - 2);
+                if (i == _popupHover)
+                    Gfx.FillRound(g, row, 9, t.ControlHover);
+                bool isSelected = i == selected;
+                Gfx.Text(g, items[i], Gfx.Semibold(14), isSelected ? t.Accent : t.Text,
+                    new RectangleF(row.X + 12, row.Y, row.Width - 44, row.Height));
+                if (isSelected)
+                    Gfx.Glyph(g, Gfx.IconCheck, 12, t.Accent, new RectangleF(row.Right - 32, row.Y, 24, row.Height));
+            }
+        }
+
+        private void PaintSidebar(Graphics g, Theme t, bool fx)
+        {
+            using (var sb = new SolidBrush(fx ? Theme.WithAlpha(t.Sidebar, 214) : t.Sidebar))
+                g.FillRectangle(sb, 0, 0, SidebarW, H);
+            using (var line = new Pen(t.Border, 1f))
+                g.DrawLine(line, SidebarW - 0.5f, 0, SidebarW - 0.5f, H);
+
+            // Brand, styled like "Kirito1337" on the website: second half in the accent color.
+            Font brand = Gfx.Semibold(18, display: true);
+            float ds4 = Gfx.Measure(g, "DS4", brand);
+            Gfx.Text(g, "DS4", brand, t.Text, new RectangleF(72, 18, 140, 26));
+            Gfx.Text(g, "Kiri", brand, t.Accent, new RectangleF(72 + ds4, 18, 100, 26));
+            Gfx.Text(g, "by Kirito1337x", Gfx.Font(12), t.TextMuted, new RectangleF(72, 43, 140, 18));
+
+            // Mini status.
+            var card = new Rectangle(12, H - 140, SidebarW - 24, 66);
+            Card(g, card);
+            Gfx.Dot(g, new PointF(card.X + 18, card.Y + 22), 4.5f, StatusColor());
+            Gfx.Text(g, _engine.IsConnected ? _engine.DeviceName : ShortStatus(), Gfx.Semibold(13), t.Text,
+                new RectangleF(card.X + 30, card.Y + 12, card.Width - 40, 20));
+            string sub = ModeNames[(int)_engine.Mode] + " mode";
+            if (_engine.IsConnected && _pad.HasBattery)
+                sub += $" · {_pad.BatteryPercent}%";
+            Gfx.Text(g, sub, Gfx.Font(12), t.TextDim, new RectangleF(card.X + 14, card.Y + 38, card.Width - 24, 18));
+        }
+
+        private void PaintDashboard(Graphics g, Theme t)
+        {
+            // Hero: controller status.
+            var hero = HeroCard;
+            Card(g, hero);
+            var iconBox = new RectangleF(hero.X + 24, hero.Y + 28, 72, 72);
+            Gfx.FillRound(g, iconBox, 18, _engine.IsConnected ? Theme.WithAlpha(t.Accent, 40) : t.Control);
+            Gfx.Glyph(g, Gfx.IconGamepad, 34, _engine.IsConnected ? t.Accent : t.TextMuted, iconBox);
+
+            float tx = hero.X + 116;
+            float textW = hero.Width - 116 - 24 - 140 - 24 - 150 - 16;
+            Gfx.Text(g, _engine.DeviceName, Gfx.Semibold(21, display: true), t.Text, new RectangleF(tx, hero.Y + 26, textW, 30));
+            Gfx.Dot(g, new PointF(tx + 5, hero.Y + 71), 4.5f, StatusColor());
+            Gfx.Text(g, _engine.StatusText, Gfx.Font(14), t.Text, new RectangleF(tx + 16, hero.Y + 60, textW - 16, 22));
+            Gfx.Text(g, _engine.DetailText, Gfx.Font(12), t.TextMuted, new RectangleF(tx, hero.Y + 86, textW, 18));
+
+            // Battery.
+            var bat = new RectangleF(hero.Right - 24 - 140 - 24 - 150, hero.Y + 28, 150, 72);
+            bool hasBattery = _engine.IsConnected && _pad.HasBattery;
+            Gfx.Text(g, "BATTERY", Gfx.Semibold(11), t.TextMuted, new RectangleF(bat.X, bat.Y, bat.Width, 14));
+            string level = hasBattery ? $"{_pad.BatteryPercent}%" : "—";
+            Gfx.Text(g, level, Gfx.Semibold(24, display: true), hasBattery ? t.Text : t.TextMuted, new RectangleF(bat.X, bat.Y + 16, bat.Width, 32));
+            if (hasBattery && _pad.Charging)
+            {
+                float lw = Gfx.Measure(g, level, Gfx.Semibold(24, display: true));
+                Gfx.Text(g, "Charging", Gfx.Font(12), Theme.Success, new RectangleF(bat.X + lw + 8, bat.Y + 26, 80, 18));
+            }
+            var barRect = new RectangleF(bat.X, bat.Bottom - 10, bat.Width, 6);
+            Gfx.FillRound(g, barRect, 3, t.Control);
+            if (hasBattery)
+            {
+                Color c = _pad.BatteryPercent <= 20 ? Theme.Danger : _pad.BatteryPercent <= 40 ? Theme.Warning : Theme.Success;
+                Gfx.FillRound(g, new RectangleF(barRect.X, barRect.Y, Math.Max(6, barRect.Width * _pad.BatteryPercent / 100f), barRect.Height), 3, c);
+            }
+
+            // Output mode.
+            var mode = ModeCard;
+            Card(g, mode);
+            Gfx.Text(g, "Output mode", Gfx.Semibold(15), t.Text, new RectangleF(mode.X + 20, mode.Y + 16, 240, 22));
+            Gfx.Text(g, ModeDescriptions[(int)_engine.Mode], Gfx.Font(13), t.TextDim,
+                new RectangleF(mode.X + 20, mode.Y + 42, mode.Width - 40, 38), Gfx.Wrap);
+            if (_engine.Mode == OutputMode.Xbox360 && _engine.VirtualPadConnected)
+                Badge(g, t, mode, "Virtual pad active", Theme.Success);
+
+            // Profile.
+            var profile = ProfileCard;
+            Card(g, profile);
+            Gfx.Text(g, "Profile", Gfx.Semibold(15), t.Text, new RectangleF(profile.X + 20, profile.Y + 16, 160, 22));
+            Gfx.Text(g, $"{HotkeyText(_config.Hotkeys.CycleProfile)} to switch", Gfx.Font(12), t.TextMuted,
+                new RectangleF(profile.X + 16, profile.Bottom - 32, profile.Width - 32, 18), Gfx.Center);
+
+            // Live input.
+            var live = LiveCard;
+            Card(g, live);
+            Gfx.Text(g, "Live input", Gfx.Semibold(15), t.Text, new RectangleF(live.X + 20, live.Y + 16, 200, 22));
+            if (!_pad.Valid)
+                Gfx.Text(g, "Waiting for input…", Gfx.Font(12), t.TextMuted, new RectangleF(live.Right - 220, live.Y + 18, 200, 18), Gfx.Right);
+            else
+                Gfx.Text(g, _pad.Bluetooth ? "Bluetooth" : "USB", Gfx.Font(12), t.TextMuted, new RectangleF(live.Right - 220, live.Y + 18, 200, 18), Gfx.Right);
+            InputVisualizer.Draw(g, new Rectangle(live.X + 16, live.Y + 48, live.Width - 32, live.Height - 60), _pad, t,
+                xbox: _engine.Mode == OutputMode.Xbox360);
+        }
+
+        private void PaintSettings(Graphics g, Theme t)
+        {
+            var p = _config.ActiveProfile;
+
+            Gfx.Text(g, "Editing profile", Gfx.Font(12), t.TextMuted, new RectangleF(724 - 140, 12, 132, 34), Gfx.Right);
+
+            CardWithTitle(g, t, SticksCard, "Sticks");
+            CardWithTitle(g, t, VibrationCard, "Vibration");
+
+            var light = LightbarCard;
+            CardWithTitle(g, t, light, "Light bar");
+            Gfx.Text(g, "Color of the controller's light bar.", Gfx.Font(13), t.TextDim, new RectangleF(light.X + 20, light.Y + 42, light.Width - 40, 18));
+            Color lightbar = _config.ResolveLightbar(t.Accent);
+            var sw = new RectangleF(light.X + 20, light.Y + 78, 64, 64);
+            Gfx.FillRound(g, sw, 14, lightbar);
+            Gfx.StrokeRound(g, sw, 14, Theme.WithAlpha(Color.White, 30));
+            Gfx.Text(g, $"#{lightbar.R:X2}{lightbar.G:X2}{lightbar.B:X2}", Gfx.Semibold(15), t.Text, new RectangleF(sw.Right + 14, sw.Y + 10, 110, 22));
+            Gfx.Text(g, p.LightbarR >= 0 ? "Custom color" : "Matches accent", Gfx.Font(12), t.TextMuted, new RectangleF(sw.Right + 14, sw.Y + 34, 110, 18));
+
+            var trig = TriggersCard;
+            CardWithTitle(g, t, trig, "Adaptive triggers");
+            Gfx.Text(g, "DualSense only", Gfx.Font(12), t.TextMuted, new RectangleF(trig.Right - 140, trig.Y + 18, 120, 18), Gfx.Right);
+            Gfx.Text(g, "L2", Gfx.Semibold(12), t.TextDim, new RectangleF(trig.X + 20, trig.Y + 50, 100, 18));
+            Gfx.Text(g, "R2", Gfx.Semibold(12), t.TextDim, new RectangleF(trig.X + 20, trig.Y + 124, 100, 18));
+
+            var touch = TouchpadCard;
+            CardWithTitle(g, t, touch, "Touchpad");
+            Gfx.Text(g, "Mode", Gfx.Semibold(12), t.TextDim, new RectangleF(touch.X + 20, touch.Y + 50, 200, 18));
+            string touchHint = p.TouchpadMode switch
+            {
+                TouchpadMode.Button => "Click sends",
+                TouchpadMode.Mouse => "Slide to move the cursor, press the pad to left-click.",
+                _ => "The touchpad is ignored."
+            };
+            Gfx.Text(g, touchHint, p.TouchpadMode == TouchpadMode.Button ? Gfx.Semibold(12) : Gfx.Font(13),
+                t.TextDim, new RectangleF(touch.X + 20, touch.Y + 124, touch.Width - 40, 18));
+
+            var keys = ShortcutsCard;
+            CardWithTitle(g, t, keys, "Shortcuts");
+            ShortcutRow(g, t, keys, 52, "Next output mode", HotkeyText(_config.Hotkeys.ToggleXbox));
+            ShortcutRow(g, t, keys, 90, "Next profile", HotkeyText(_config.Hotkeys.CycleProfile));
+            Gfx.Text(g, "Work everywhere, even while a game is in focus.", Gfx.Font(12), t.TextMuted,
+                new RectangleF(keys.X + 20, keys.Bottom - 34, keys.Width - 40, 18));
+        }
+
+        private void PaintSystem(Graphics g, Theme t)
+        {
+            var vigem = VigemCard;
+            CardWithTitle(g, t, vigem, "ViGEmBus");
+            Badge(g, t, vigem, _engine.VigemInstalled ? "Installed" : "Missing", _engine.VigemInstalled ? Theme.Success : Theme.Warning);
+            Gfx.Text(g, "Driver that creates the virtual Xbox 360 controller. Needed for Xbox 360 mode.",
+                Gfx.Font(13), t.TextDim, new RectangleF(vigem.X + 20, vigem.Y + 44, vigem.Width - 40, 40), Gfx.Wrap);
+            if (_engine.VigemInstalled)
+                Gfx.Text(g, _engine.VirtualPadConnected ? "Virtual pad connected" : "Ready · the virtual pad appears when a controller is linked",
+                    Gfx.Font(12), t.TextMuted, new RectangleF(vigem.X + 20, vigem.Bottom - 40, vigem.Width - 40, 18));
+
+            var hid = HidHideCard;
+            CardWithTitle(g, t, hid, "HidHide (optional)");
+            Badge(g, t, hid, _hidHideInstalled ? "Installed" : "Not installed", _hidHideInstalled ? Theme.Success : t.TextMuted);
+            Gfx.Text(g, "Hides the PlayStation controller from games so they only see the virtual Xbox pad. Prevents double input.",
+                Gfx.Font(13), t.TextDim, new RectangleF(hid.X + 20, hid.Y + 44, hid.Width - 40, 58), Gfx.Wrap);
+
+            CardWithTitle(g, t, AppCard, "App");
+
+            var look = AppearanceCard;
+            CardWithTitle(g, t, look, "Theme");
+            Gfx.Text(g, t.Name, Gfx.Semibold(15), t.Accent, new RectangleF(look.X + 20, look.Y + 100, 120, 22));
+            Gfx.Text(g, t.EffectName + (_config.EffectsEnabled ? "" : " (off)"), Gfx.Font(13), t.TextDim,
+                new RectangleF(look.X + 20 + Gfx.Measure(g, t.Name, Gfx.Semibold(15)) + 10, look.Y + 101, 220, 22));
+
+            var about = AboutCard;
+            Card(g, about);
+            Gfx.Text(g, "DS4Kiri", Gfx.Semibold(22, display: true), t.Text, new RectangleF(about.X + 156, about.Y + 22, 200, 30));
+            string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "";
+            Gfx.Text(g, $"v{version} · by Kirito1337x", Gfx.Font(13), t.TextDim, new RectangleF(about.X + 156, about.Y + 54, 300, 18));
+            Gfx.Text(g, "PlayStation controllers on PC, made simple. Free and open source (MIT).", Gfx.Font(13), t.TextMuted,
+                new RectangleF(about.X + 156, about.Y + 74, about.Width - 180, 18));
+        }
+
+        private void CardWithTitle(Graphics g, Theme t, Rectangle card, string title)
+        {
+            Card(g, card);
+            Gfx.Text(g, title, Gfx.Semibold(15), t.Text, new RectangleF(card.X + 20, card.Y + 16, card.Width - 40, 22));
+        }
+
+        private static void Badge(Graphics g, Theme t, Rectangle card, string text, Color color)
+        {
+            Font f = Gfx.Semibold(12);
+            float w = Gfx.Measure(g, text, f) + 24;
+            var r = new RectangleF(card.Right - 20 - w, card.Y + 16, w, 22);
+            Gfx.FillRound(g, r, 11, Theme.WithAlpha(color, 38));
+            Gfx.Dot(g, new PointF(r.X + 11, r.Y + 11), 3, color);
+            Gfx.Text(g, text, f, color, new RectangleF(r.X + 18, r.Y, w - 20, r.Height));
+        }
+
+        private static void ShortcutRow(Graphics g, Theme t, Rectangle card, int y, string label, string keys)
+        {
+            Gfx.Text(g, label, Gfx.Font(14), t.Text, new RectangleF(card.X + 20, card.Y + y, 160, 28));
+            Font f = Gfx.Semibold(12);
+            float x = card.Right - 20;
+            foreach (string key in keys.Split(" + ").Reverse())
+            {
+                float w = Gfx.Measure(g, key, f) + 16;
+                x -= w;
+                var r = new RectangleF(x, card.Y + y + 2, w, 24);
+                Gfx.FillRound(g, r, 6, t.Control);
+                using (var pen = new Pen(Theme.WithAlpha(Color.Black, 90), 1f))
+                    g.DrawLine(pen, r.X + 4, r.Bottom - 0.5f, r.Right - 4, r.Bottom - 0.5f);
+                Gfx.Text(g, key, f, t.Text, r, Gfx.Center);
+                x -= 6;
+            }
+        }
+
+        private void PaintTooltip(Graphics g, Theme t)
+        {
+            if (!_tooltipShown || _hover == null || _pressed != null)
+                return;
+            string? tip = _hover.CurrentTooltip;
+            if (string.IsNullOrEmpty(tip))
+                return;
+
+            Font f = Gfx.Font(12);
+            float w = Gfx.Measure(g, tip, f) + 20;
+            float h = 28;
+            var b = _hover.Bounds;
+            float x = Math.Clamp(b.X + b.Width / 2f - w / 2f, 6, W - w - 6);
+            float y = b.Bottom + 6;
+            if (y + h > H - 4)
+                y = b.Y - h - 6;
+            var r = new RectangleF(x, y, w, h);
+            Gfx.FillRound(g, r, 6, Theme.Mix(t.Control, Color.Black, 0.1f));
+            Gfx.StrokeRound(g, r, 6, t.Border);
+            Gfx.Text(g, tip, f, t.Text, r, Gfx.Center);
+        }
+
+        private Color StatusColor()
+        {
+            if (_engine.IsConnected)
+                return Theme.Success;
+            if (_engine.IsPausedByUser)
+                return CurrentTheme.TextMuted;
+            return Theme.Warning;
+        }
+
+        private string ShortStatus()
+        {
+            if (_engine.IsPausedByUser) return "Disconnected";
+            return "Searching…";
+        }
+
+        // ── Input ──────────────────────────────────────────────────────────
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Point p = ToLogical(e.Location);
+            if (_openDropdown != null)
+            {
+                int idx = PopupIndexAt(p);
+                if (idx != _popupHover)
+                {
+                    _popupHover = idx;
+                    Invalidate();
+                }
+                Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
+                return;
+            }
+            if (_pressed != null)
+            {
+                _pressed.MouseDrag(p);
+                Redraw();
+                return;
+            }
+
+            Widget? hit = ActiveWidgets.LastOrDefault(w => w.HitTest(p));
+            if (hit != _hover)
+            {
+                if (_hover != null) _hover.Hovered = false;
+                _hover = hit;
+                if (_hover != null) _hover.Hovered = true;
+                _hoverSince = Environment.TickCount64;
+                _tooltipShown = false;
+                Redraw();
+            }
+            if (hit is SegmentedWidget seg)
+            {
+                seg.TrackHover(p);
+                Redraw();
+            }
+            Cursor = hit?.Cursor ?? Cursors.Default;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -278,279 +1150,354 @@ namespace DualSenseApp.Ui
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left)
                 return;
-
-            _flashingButton = FindButtonAt(e.Location);
-            _clickFlash = _flashingButton.IsEmpty ? 0f : 1f;
-            Invalidate();
-
-            if (_rectClose.Contains(e.Location)) { ExitApp(); return; }
-            if (_rectMin.Contains(e.Location))
+            Point p = ToLogical(e.Location);
+            if (_openDropdown != null)
             {
-                if (_config.MinimizeToTray)
-                    _tray?.HideToTray();
-                else
-                    WindowState = FormWindowState.Minimized;
+                var dropdown = _openDropdown;
+                int idx = PopupIndexAt(p);
+                CloseDropdown();
+                _swallowMouseUp = true;
+                if (idx >= 0)
+                    dropdown.Select?.Invoke(idx);
                 return;
             }
-            if (_rectThemeBtn.Contains(e.Location))
-            {
-                _config.ThemeIndex = (_config.ThemeIndex + 1) % AnimeTheme.All.Length;
-                ApplyThemeAccent();
-                ConfigStore.Save(_config);
-                Invalidate();
+            Widget? hit = ActiveWidgets.LastOrDefault(w => w.HitTest(p));
+            if (hit == null || !hit.Enabled)
                 return;
-            }
-            if (_rectGitHub.Contains(e.Location))
-            {
-                OpenSocialLink("https://github.com/Kirito1337x");
-                return;
-            }
-            if (_rectYouTube.Contains(e.Location))
-            {
-                OpenSocialLink("https://www.youtube.com/@Kirito1337x");
-                return;
-            }
-            if (_rectLed.Contains(e.Location))
-            {
-                ShowLedColorPicker();
-                return;
-            }
-            if (_rectModeBtn.Contains(e.Location)) { ToggleXbox(); return; }
-            if (_rectUnlockBtn.Contains(e.Location))
-            {
-                _config.AutoHidHide = false;
-                ConfigStore.Save(_config);
-                _engine.ApplyHidHide(forceAdmin: true);
-                Invalidate();
-                return;
-            }
-            if (_rectHidHideBtn.Contains(e.Location))
-            {
-                _config.AutoHidHide = !_config.AutoHidHide;
-                ConfigStore.Save(_config);
-                _engine.ApplyHidHide(forceAdmin: true);
-                Invalidate();
-                return;
-            }
-            if (!_engine.IsInstalling)
-            {
-                if (_rectInstallVigem.Contains(e.Location))
-                {
-                    _ = InstallDriversFromButtonAsync();
-                    return;
-                }
-            }
-            if (_rectProfile.Contains(e.Location)) { CycleProfile(); return; }
-            if (_rectTrigL.Contains(e.Location))
-            {
-                CycleTrigger(left: true);
-                return;
-            }
-            if (_rectTrigR.Contains(e.Location))
-            {
-                CycleTrigger(left: false);
-                return;
-            }
-            if (_rectVibToggle.Contains(e.Location))
-            {
-                ToggleVibration();
-                return;
-            }
-            if (_rectStickLSlider.Contains(e.Location))
-            {
-                UpdateSliderValue(e.X, _rectStickLSlider, (val) => _config.ActiveProfile.StickSensitivityL = val, 150);
-                _draggingVibration = true;
-                return;
-            }
-            if (_rectStickRSlider.Contains(e.Location))
-            {
-                UpdateSliderValue(e.X, _rectStickRSlider, (val) => _config.ActiveProfile.StickSensitivityR = val, 150);
-                _draggingVibration = true;
-                return;
-            }
-            if (_rectDeadzoneSlider.Contains(e.Location))
-            {
-                UpdateSliderValue(e.X, _rectDeadzoneSlider, (val) => _config.ActiveProfile.DeadzonePercent = val, 25);
-                _draggingVibration = true;
-                return;
-            }
-            if (_rectVibrationSlider.Contains(e.Location))
-            {
-                UpdateSliderValue(e.X, _rectVibrationSlider, (val) => _config.ActiveProfile.VibrationIntensity = val, 150);
-                _draggingVibration = true;
-                return;
-            }
-            if (_rectTouchpadMode.Contains(e.Location))
-            {
-                CycleTouchpadMode();
-                return;
-            }
-            if (_rectStartup.Contains(e.Location))
-            {
-                _config.StartWithWindows = !_config.StartWithWindows;
-                StartupService.Apply(_config.StartWithWindows);
-                ConfigStore.Save(_config);
-                Invalidate();
-                return;
-            }
-            if (_rectConnection.Contains(e.Location))
-            {
-                if (_engine.IsConnected)
-                    _engine.Disconnect();
-                else
-                    _engine.Connect();
-                Invalidate();
-                return;
-            }
-        }
-
-        private async Task InstallDriversFromButtonAsync()
-        {
-            try
-            {
-                await _engine.InstallDriversAsync(true, false);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    this,
-                    ex.GetBaseException().Message,
-                    "Driver installation failed",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-
-            Rectangle hoveredButton = FindButtonAt(e.Location);
-            if (hoveredButton != _hoveredButton)
-            {
-                _hoveredButton = hoveredButton;
-                Invalidate();
-            }
-
-            // Handle slider dragging
-            if (_draggingVibration)
-            {
-                var profile = _config.ActiveProfile;
-                if (_rectStickLSlider.Contains(e.Location))
-                    UpdateSliderValue(e.X, _rectStickLSlider, (val) => profile.StickSensitivityL = val, 150);
-                else if (_rectStickRSlider.Contains(e.Location))
-                    UpdateSliderValue(e.X, _rectStickRSlider, (val) => profile.StickSensitivityR = val, 150);
-                else if (_rectDeadzoneSlider.Contains(e.Location))
-                    UpdateSliderValue(e.X, _rectDeadzoneSlider, (val) => profile.DeadzonePercent = val, 25);
-                else if (_rectVibrationSlider.Contains(e.Location))
-                    UpdateSliderValue(e.X, _rectVibrationSlider, (val) => profile.VibrationIntensity = val, 150);
-            }
-
-            bool hand = _rectClose.Contains(e.Location) || _rectMin.Contains(e.Location) ||
-                        _rectGitHub.Contains(e.Location) || _rectYouTube.Contains(e.Location) ||
-                        _rectThemeBtn.Contains(e.Location) || _rectModeBtn.Contains(e.Location) ||
-                        _rectUnlockBtn.Contains(e.Location) || _rectHidHideBtn.Contains(e.Location) ||
-                        _rectInstallVigem.Contains(e.Location) ||
-                        _rectProfile.Contains(e.Location) ||
-                        _rectTrigL.Contains(e.Location) || _rectTrigR.Contains(e.Location) || _rectVibToggle.Contains(e.Location) ||
-                        _rectTouchpadMode.Contains(e.Location) || _rectStartup.Contains(e.Location) ||
-                        _rectStickLSlider.Contains(e.Location) || _rectStickRSlider.Contains(e.Location) ||
-                        _rectDeadzoneSlider.Contains(e.Location) || _rectVibrationSlider.Contains(e.Location) ||
-                        _rectConnection.Contains(e.Location) || _rectLed.Contains(e.Location);
-            Cursor = hand ? Cursors.Hand : Cursors.Default;
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            _hoveredButton = Rectangle.Empty;
-            Invalidate();
+            _pressed = hit;
+            hit.Pressed = true;
+            _tooltipShown = false;
+            Capture = true;
+            hit.MouseDown(p);
+            Redraw();
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            _draggingVibration = false;
-            ConfigStore.Save(_config);
+            if (_swallowMouseUp)
+            {
+                _swallowMouseUp = false;
+                return;
+            }
+            var w = _pressed;
+            if (w == null)
+                return;
+            _pressed = null;
+            Capture = false;
+            w.Pressed = false;
+            Point p = ToLogical(e.Location);
+            w.MouseUp(p, w.HitTest(p));
+            Redraw();
         }
 
-        private void UpdateSliderValue(int mouseX, Rectangle sliderRect, Action<int> setValue, int maxValue)
+        protected override void OnMouseLeave(EventArgs e)
         {
-            float ratio = Math.Max(0, Math.Min(1, (mouseX - sliderRect.X) / (float)sliderRect.Width));
-            int value = Math.Clamp((int)Math.Round(ratio * maxValue), 0, maxValue);
-            setValue(value);
-            Invalidate();
+            base.OnMouseLeave(e);
+            if (_hover != null && _pressed == null)
+            {
+                _hover.Hovered = false;
+                _hover = null;
+                _tooltipShown = false;
+                Redraw();
+            }
         }
 
-        private void ToggleXbox()
+        // ── Periodic refresh ───────────────────────────────────────────────
+
+        private void Tick()
         {
-            if (_engine.UniversalModeActive)
+            if (!Visible || WindowState == FormWindowState.Minimized)
             {
-                _engine.UniversalModeActive = false;
-                _engine.XboxModeActive = true;
-            }
-            else if (_engine.XboxModeActive)
-            {
-                _engine.XboxModeActive = false;
-            }
-            else
-            {
-                _engine.UniversalModeActive = true;
+                UpdateTrayTooltip();
+                return;
             }
 
-            _config.ActiveProfile.UniversalMode = _engine.UniversalModeActive;
-            _config.ActiveProfile.XboxMode = _engine.XboxModeActive;
-            ConfigStore.Save(_config);
+            bool dirty = false;
+
+            _pad = _engine.Snapshot();
+            int hash = _pad.VisualHash();
+            if (hash != _padHash)
+            {
+                _padHash = hash;
+                dirty = true;
+            }
+
+            foreach (var w in ActiveWidgets)
+            {
+                dirty |= w.Animate();
+                if (w is ToggleWidget { IsAnimating: true } || w is SegmentedWidget { IsAnimating: true } || w is LogoWidget { IsAnimating: true })
+                    dirty = true;
+            }
+
+            dirty |= UpdateTrayTooltip();
+
+            if (!_tooltipShown && _hover?.CurrentTooltip != null && _pressed == null &&
+                Environment.TickCount64 - _hoverSince > 550)
+            {
+                _tooltipShown = true;
+                dirty = true;
+            }
+
+            long now = Environment.TickCount64;
+            if (now - _lastHidHideCheck > 2000)
+            {
+                _lastHidHideCheck = now;
+                bool installed = HidHideService.Installed;
+                if (installed != _hidHideInstalled)
+                {
+                    _hidHideInstalled = installed;
+                    dirty = true;
+                }
+            }
+
+            // ~30 fps for the particles; the UI layer is only re-rendered when something changed.
+            bool frame = false;
+            if (_config.EffectsEnabled)
+            {
+                long ms = _clock.ElapsedMilliseconds;
+                if (ms - _lastEffectMs >= 33)
+                {
+                    _effects.Update((ms - _lastEffectMs) / 1000f);
+                    _lastEffectMs = ms;
+                    frame = true;
+                }
+            }
+
+            if (dirty)
+                Redraw();
+            else if (frame)
+                Invalidate();
+        }
+
+        /// <summary>Returns true when the visible engine status changed.</summary>
+        private bool UpdateTrayTooltip()
+        {
+            string sig = string.Join("|", _engine.DeviceName, _engine.StatusText, _engine.DetailText,
+                _engine.IsConnected, _engine.VigemInstalled, _engine.VirtualPadConnected, _engine.IsInstalling,
+                _engine.IsPausedByUser, _engine.Mode);
+            if (sig == _statusSignature)
+                return false;
+            _statusSignature = sig;
+            string tip = _engine.IsConnected
+                ? $"DS4Kiri · {_engine.DeviceName} · {ModeNames[(int)_engine.Mode]}"
+                : $"DS4Kiri · {ShortStatus()}";
+            _tray.SetTooltip(tip);
+            return true;
+        }
+
+        // ── Actions ────────────────────────────────────────────────────────
+
+        private void ShowPage(int index)
+        {
+            if (_page == index)
+                return;
+            CloseDropdown();
+            if (_hover != null) _hover.Hovered = false;
+            _hover = null;
+            _page = index;
+            Redraw();
+        }
+
+        private void SetMode(OutputMode mode)
+        {
+            _engine.Mode = mode;
+            var p = _config.ActiveProfile;
+            p.XboxMode = mode == OutputMode.Xbox360;
+            Save();
             _engine.ApplyHidHide();
-            Invalidate();
+            Redraw();
         }
+
+        private void CycleMode() => SetMode((OutputMode)(((int)_engine.Mode + 1) % 2));
 
         private void CycleProfile()
         {
-            var p = _config.NextProfile();
-            _engine.XboxModeActive = p.XboxMode;
-            _engine.UniversalModeActive = p.UniversalMode;
-            ConfigStore.Save(_config);
+            _config.NextProfile();
+            ApplyActiveProfile();
+        }
+
+        private void PreviousProfile()
+        {
+            _config.PreviousProfile();
+            ApplyActiveProfile();
+        }
+
+        private void ApplyActiveProfile()
+        {
+            var p = _config.ActiveProfile;
+            _engine.Mode = p.XboxMode ? OutputMode.Xbox360 : OutputMode.PlayStation;
+            RefreshLightbar();
+            Save();
             _engine.ApplyHidHide();
-            Invalidate();
+            Redraw();
         }
 
-        private void CycleTrigger(bool left)
+        private void SetTheme(int index)
         {
-            var p = _config.ActiveProfile;
-            if (left)
-                p.TriggerPresetL = NextTrigger(p.TriggerPresetL);
-            else
-                p.TriggerPresetR = NextTrigger(p.TriggerPresetR);
-            ConfigStore.Save(_config);
-            Invalidate();
+            _config.ThemeIndex = index;
+            ApplyTheme();
+            Save();
         }
 
-        private static TriggerPreset NextTrigger(TriggerPreset current)
+        private void ApplyTheme()
         {
-            int n = ((int)current + 1) % Enum.GetValues<TriggerPreset>().Length;
-            return (TriggerPreset)n;
+            BackColor = CurrentTheme.Background;
+            _effects.SetTheme(CurrentTheme);
+            ApplyWindowFrame();
+            RefreshLightbar();
+            _sidebarLogo.Replay();
+            Redraw();
         }
 
-        private void CycleTouchpadMode()
+        private void OpenDropdown(DropdownWidget dropdown)
         {
-            var p = _config.ActiveProfile;
-            p.TouchpadMode = p.TouchpadMode switch
+            if (_hover != null) _hover.Hovered = false;
+            _hover = null;
+            _tooltipShown = false;
+            _openDropdown = dropdown;
+            dropdown.IsOpen = true;
+            _popupHover = -1;
+            Redraw();
+        }
+
+        private void CloseDropdown()
+        {
+            if (_openDropdown == null)
+                return;
+            _openDropdown.IsOpen = false;
+            _openDropdown = null;
+            _popupHover = -1;
+            Redraw();
+        }
+
+        private void SelectProfile(int index)
+        {
+            if (index < 0 || index >= _config.Profiles.Count)
+                return;
+            _config.ActiveProfileName = _config.Profiles[index].Name;
+            ApplyActiveProfile();
+        }
+
+        private void SaveProfileAs()
+        {
+            CloseDropdown();
+            string current = _config.ActiveProfile.Name;
+            string suggestion = string.Equals(current, "Default", StringComparison.OrdinalIgnoreCase)
+                ? NextFreeProfileName()
+                : current;
+            string? name = KiriDialog.AskName(this, CurrentTheme, "Save profile",
+                "Saves the current settings as a profile you can pick later. Give it a name:",
+                suggestion, "Save",
+                n => _config.FindProfile(n) != null ? "A profile with this name already exists: it will be updated." : null);
+            if (name == null)
+                return;
+            if (name.Length == 0)
+                name = "Default";
+            _config.SaveProfileAs(name);
+            ApplyActiveProfile();
+        }
+
+        private string NextFreeProfileName()
+        {
+            for (int i = 1; ; i++)
             {
-                TouchpadMode.Off => TouchpadMode.Button,
-                TouchpadMode.Button => TouchpadMode.Mouse,
-                _ => TouchpadMode.Off
-            };
-            ConfigStore.Save(_config);
-            Invalidate();
+                string name = $"Profile {i}";
+                if (_config.FindProfile(name) == null)
+                    return name;
+            }
         }
 
-        private bool _vibrationEnabled = true;
-
-        private void ToggleVibration()
+        private void DeleteActiveProfile()
         {
-            _vibrationEnabled = !_vibrationEnabled;
-            Invalidate();
+            if (_config.Profiles.Count <= 1)
+                return;
+            string name = _config.ActiveProfile.Name;
+            if (!KiriDialog.Confirm(this, CurrentTheme, "Delete profile",
+                    $"Delete the profile \"{name}\"? This cannot be undone.", "Delete"))
+                return;
+            _config.DeleteProfile(name);
+            ApplyActiveProfile();
+        }
+
+        private void ResetAll()
+        {
+            if (!KiriDialog.Confirm(this, CurrentTheme, "Reset everything",
+                    "Restores every setting to its default: theme, profiles, shortcuts and app options. Saved profiles are deleted.",
+                    "Reset all"))
+                return;
+            bool hadStartup = _config.StartWithWindows;
+            _config.ResetToDefaults();
+            if (hadStartup)
+                StartupService.Apply(false);
+            _hotkeys?.Register(_config.Hotkeys);
+            ApplyTheme();
+            ApplyActiveProfile();
+        }
+
+        private void RefreshLightbar()
+        {
+            var accent = CurrentTheme.Accent;
+            _engine.LightbarFallback = accent;
+            _engine.SetLightbarColor(_config.ResolveLightbar(accent));
+        }
+
+        private void ShowLedColorPicker()
+        {
+            using var picker = new LedColorForm(CurrentTheme, _config.ResolveLightbar(CurrentTheme.Accent));
+            picker.ColorChanged += color =>
+            {
+                var profile = _config.ActiveProfile;
+                profile.LightbarR = color.R;
+                profile.LightbarG = color.G;
+                profile.LightbarB = color.B;
+                _engine.SetLightbarColor(color);
+                Redraw();
+            };
+            picker.ShowDialog(this);
+            Save();
+        }
+
+        private async Task InstallDriversAsync(bool vigem, bool hidHide)
+        {
+            try
+            {
+                await _engine.InstallDriversAsync(vigem, hidHide);
+                _hidHideInstalled = HidHideService.Installed;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.GetBaseException().Message, "Driver installation failed",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            Redraw();
+        }
+
+        private void OpenLink(string target)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "Unable to open", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void Save() => ConfigStore.Save(_config);
+
+        private int ProfileIndex() => Math.Max(0, _config.Profiles.FindIndex(p =>
+            string.Equals(p.Name, _config.ActiveProfileName, StringComparison.OrdinalIgnoreCase)));
+
+        private string HotkeyText(int key)
+        {
+            var parts = new List<string>();
+            if (_config.Hotkeys.Ctrl) parts.Add("Ctrl");
+            if (_config.Hotkeys.Shift) parts.Add("Shift");
+            if (_config.Hotkeys.Alt) parts.Add("Alt");
+            parts.Add(((Keys)key).ToString());
+            return string.Join(" + ", parts);
         }
 
         private void ExitApp()
@@ -559,548 +1506,35 @@ namespace DualSenseApp.Ui
             Close();
         }
 
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            var t = CurrentTheme;
-
-            // Draw background: image or solid color
-            if (!string.IsNullOrEmpty(t.BackgroundImage))
-            {
-                string fullPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, t.BackgroundImage);
-                if (System.IO.File.Exists(fullPath) && (_bgImage == null || _bgImagePath != fullPath))
-                {
-                    _bgImage?.Dispose();
-                    try { _bgImage = new Bitmap(fullPath); } catch { _bgImage = null; }
-                    _bgImagePath = fullPath;
-                }
-                if (_bgImage != null)
-                {
-                    g.DrawImage(_bgImage, 0, 0, Width, Height);
-                    // Dark overlay for readability
-                    using var overlay = new SolidBrush(Color.FromArgb(140, t.BgDark));
-                    g.FillRectangle(overlay, 0, 0, Width, Height);
-                }
-                else
-                {
-                    g.Clear(t.BgDark);
-                }
-            }
-            else
-            {
-                _bgImage?.Dispose();
-                _bgImage = null;
-                _bgImagePath = null;
-                g.Clear(t.BgDark);
-            }
-
-            using (var gridPen = new Pen(Color.FromArgb(12, t.PrimaryNeon), 1))
-            {
-                for (int x = 0; x < Width; x += 26) g.DrawLine(gridPen, x, 0, x, Height);
-                for (int y = 0; y < Height; y += 26) g.DrawLine(gridPen, 0, y, Width, y);
-            }
-
-            using var brushPrimary = new SolidBrush(t.PrimaryNeon);
-            using var brushSecondary = new SolidBrush(t.SecondaryNeon);
-            using var brushText = new SolidBrush(t.TextMain);
-            using var brushDim = new SolidBrush(t.TextDim);
-
-            g.FillRectangle(brushPrimary, 24, 15, 6, 18);
-            const string appName = "DS4Kiri //";
-            g.DrawString(appName, _fontTitle, brushText, 35, 15);
-            float authorX = 35 + g.MeasureString(appName, _fontTitle).Width + 8;
-            g.DrawString("KIRITO1337X", _fontTitle, brushSecondary, authorX, 15);
-
-            DrawSocialButton(g, _rectGitHub, "GITHUB", t, DrawGitHubIcon);
-            DrawSocialButton(g, _rectYouTube, "YOUTUBE", t, DrawYouTubeIcon);
-            DrawCyberButton(
-                g,
-                _rectThemeBtn,
-                t.Name,
-                _fontSmall,
-                Color.FromArgb(255, 8, 10, 18),
-                t.SecondaryNeon,
-                t.TextMain);
-            DrawCyberButton(g, _rectMin, "_", _fontSmall, t.BgPanel, t.TextDim, t.TextMain);
-            DrawCyberButton(g, _rectClose, "X", _fontSmall, Color.FromArgb(60, 15, 30), t.PrimaryNeon, t.PrimaryNeon);
-
-            var statusRect = new Rectangle(24, 50, 512, 56);
-            Color connBorder = _engine.IsConnected ? Color.FromArgb(0, 220, 100) : Color.FromArgb(255, 50, 50);
-            DrawChamferPanel(g, statusRect, t.BgPanel, connBorder, 8);
-            Color ledColor = _engine.IsConnected ? Color.FromArgb(0, 255, 100) : Color.FromArgb(255, 40, 40);
-            using (var ledBrush = new SolidBrush(ledColor))
-                g.FillEllipse(ledBrush, 40, 66, 12, 12);
-            g.DrawString(_engine.StatusText, _fontTitle, brushText, 60, 61);
-            string bat = !_engine.IsConnected
-                ? ""
-                : _pad.Kind == SonyPadKind.Generic
-                    ? "BAT N/A  "
-                    : $"BAT {(_pad.Charging ? "CHG " : "")}{_pad.BatteryPercent}%  ";
-            g.DrawString(bat + _engine.ConnText, _fontSmall, brushDim, 61, 83);
-
-            bool connected = _engine.IsConnected;
-            DrawCyberButton(
-                g,
-                _rectConnection,
-                connected ? "DISCONNECT" : "CONNECT",
-                _fontSub,
-                connected ? Color.FromArgb(60, 180, 20, 20) : Color.FromArgb(35, t.SecondaryNeon),
-                connected ? Color.FromArgb(255, 60, 60) : t.SecondaryNeon,
-                connected ? Color.FromArgb(255, 80, 80) : t.SecondaryNeon);
-            Color lightbarColor = _config.ResolveLightbar(t.PrimaryNeon);
-            DrawCyberButton(
-                g,
-                _rectLed,
-                "LED COLOR",
-                _fontSmall,
-                Color.FromArgb(150, t.BgDark),
-                lightbarColor,
-                lightbarColor);
-            using (var ledPreview = new SolidBrush(lightbarColor))
-                g.FillEllipse(ledPreview, _rectLed.X + 25, _rectLed.Y + 22, 12, 12);
-
-            string modeTitle = _engine.UniversalModeActive
-                ? "UNIVERSAL: HID → XBOX VIRTUAL"
-                : _engine.XboxModeActive
-                    ? "OVERDRIVE: XBOX 360 EMULATION"
-                    : "PASSTHROUGH: NATIVE PLAYSTATION";
-            Color modeBorder = _engine.UniversalModeActive || _engine.XboxModeActive ? t.PrimaryNeon : t.SecondaryNeon;
-            Color modeFill = _engine.UniversalModeActive || _engine.XboxModeActive
-                ? Color.FromArgb(45, t.PrimaryNeon)
-                : Color.FromArgb(45, t.SecondaryNeon);
-            DrawCyberButton(g, _rectModeBtn, modeTitle, _fontTitle, modeFill, modeBorder, t.TextMain);
-
-            DrawCyberButton(g, _rectUnlockBtn, "RESET HIDHIDE", _fontSub, t.BgPanel, t.TextDim, t.TextMain);
-            string cloakLabel = _config.AutoHidHide ? "STEALTH CLOAK: ON" : "STEALTH CLOAK: OFF";
-            Color cloakColor = _config.AutoHidHide ? t.SecondaryNeon : t.TextDim;
-            DrawCyberButton(g, _rectHidHideBtn, cloakLabel, _fontSub, t.BgPanel, cloakColor, cloakColor);
-
-            string vigemTxt = _engine.VigemInstalled ? "VIGEMBUS: READY" : "INSTALL VIGEMBUS";
-            Color vigemCol = _engine.VigemInstalled ? t.SecondaryNeon : t.PrimaryNeon;
-            DrawCyberButton(g, _rectInstallVigem, vigemTxt, _fontSub, t.BgPanel, vigemCol, vigemCol);
-
-            bool hidOk = HidHideService.Installed;
-            string hidTxt = hidOk ? "HIDHIDE: READY" : "INSTALL HIDHIDE";
-            Color hidCol = hidOk ? t.SecondaryNeon : t.PrimaryNeon;
-            DrawCyberButton(g, _rectHidHideBtn, hidTxt, _fontSub, t.BgPanel, hidCol, hidCol);
-
-            DrawBatteryIndicator(g, _rectBattery, t);
-
-            var profile = _config.ActiveProfile;
-            DrawCyberButton(g, _rectProfile, $"PROFILE: {profile.Name.ToUpperInvariant()}", _fontSub, t.BgPanel, t.SecondaryNeon, t.TextMain);
-            DrawCyberButton(g, _rectTrigL, $"L2: {profile.TriggerPresetL}", _fontSmall, t.BgPanel, t.PrimaryNeon, t.TextMain);
-            DrawCyberButton(g, _rectTrigR, $"R2: {profile.TriggerPresetR}", _fontSmall, t.BgPanel, t.PrimaryNeon, t.TextMain);
-            
-            // Vibration toggle
-            string vibTxt = _vibrationEnabled ? "VIBRATION: ON" : "VIBRATION: OFF";
-            Color vibCol = _vibrationEnabled ? t.SecondaryNeon : t.TextDim;
-            DrawCyberButton(g, _rectVibToggle, vibTxt, _fontSub, t.BgPanel, vibCol, vibCol);
-
-            // Stick Sensitivity Labels
-            g.DrawString("STICK L SENSITIVITY", _fontSmall, brushSecondary, _rectStickLLabel.X, _rectStickLLabel.Y);
-            DrawCyberSlider(g, _rectStickLSlider, profile.StickSensitivityL, 150, t);
-            g.DrawString($"{profile.StickSensitivityL}%", _fontSmall, brushSecondary, _rectStickLSlider.Right - 40, _rectStickLLabel.Y);
-
-            g.DrawString("STICK R SENSITIVITY", _fontSmall, brushSecondary, _rectStickRLabel.X, _rectStickRLabel.Y);
-            DrawCyberSlider(g, _rectStickRSlider, profile.StickSensitivityR, 150, t);
-            g.DrawString($"{profile.StickSensitivityR}%", _fontSmall, brushSecondary, _rectStickRSlider.Right - 40, _rectStickRLabel.Y);
-
-            // Deadzone & Vibration Labels
-            g.DrawString("DEADZONE THRESHOLD", _fontSmall, brushSecondary, _rectDeadzoneLabel.X, _rectDeadzoneLabel.Y);
-            DrawCyberSlider(g, _rectDeadzoneSlider, profile.DeadzonePercent, 25, t);
-            g.DrawString($"{profile.DeadzonePercent}%", _fontSmall, brushSecondary, _rectDeadzoneSlider.Right - 40, _rectDeadzoneLabel.Y);
-
-            g.DrawString("VIBRATION INTENSITY", _fontSmall, brushSecondary, _rectVibrationLabel.X, _rectVibrationLabel.Y);
-            DrawCyberSlider(g, _rectVibrationSlider, profile.VibrationIntensity, 150, t);
-            g.DrawString($"{profile.VibrationIntensity}%", _fontSmall, brushSecondary, _rectVibrationSlider.Right - 40, _rectVibrationLabel.Y);
-
-            // Touchpad & Startup
-            string tpMode = profile.TouchpadMode.ToString().ToUpper();
-            DrawCyberButton(g, _rectTouchpadMode, $"TOUCHPAD: {tpMode}", _fontSub, t.BgPanel, t.SecondaryNeon, t.TextMain);
-            string startTxt = _config.StartWithWindows ? "STARTUP: ON" : "STARTUP: OFF";
-            Color startCol = _config.StartWithWindows ? t.SecondaryNeon : t.TextDim;
-            DrawCyberButton(g, _rectStartup, startTxt, _fontSub, t.BgPanel, startCol, startCol);
-
-            // Input Visualizer - Draw controller layout
-            Color lowerPanelFill = Color.FromArgb(45, t.BgDark);
-            DrawChamferPanel(g, _rectInputDisplay, lowerPanelFill, Color.FromArgb(90, t.PrimaryNeon), 12);
-            InputVisualizer.DrawControllerLayout(g, _rectInputDisplay, _pad, t);
-
-            // Controller Info Section
-            DrawChamferPanel(g, _rectControllerInfo, lowerPanelFill, Color.FromArgb(90, t.PrimaryNeon), 12);
-            string connStatus = _engine.IsConnected ? "🟢 CONNECTED" : "🔴 DISCONNECTED";
-            string vibStatus = _pad.Kind == SonyPadKind.Generic
-                ? "N/A"
-                : _vibrationEnabled ? "🔊 ON" : "🔇 OFF";
-            string mode = _engine.UniversalModeActive ? "UNIVERSAL MODE" : _engine.XboxModeActive ? "XBOX MODE" : "PLAYSTATION MODE";
-            string batteryLabel = _pad.Kind == SonyPadKind.Generic ? "N/A" : $"{_pad.BatteryPercent}%";
-            g.DrawString($"{connStatus} | VIBRATION {vibStatus} | {mode} | BAT {batteryLabel}", 
-                _fontSmall, brushSecondary, _rectControllerInfo.X + 12, _rectControllerInfo.Y + 12);
-            g.DrawString($"LX:{_pad.LX:D3} LY:{_pad.LY:D3} | RX:{_pad.RX:D3} RY:{_pad.RY:D3} | L2:{_pad.L2:D3} R2:{_pad.R2:D3}", 
-                _fontSmall, brushSecondary, _rectControllerInfo.X + 12, _rectControllerInfo.Y + 35);
-            g.DrawString($"Buttons: {(_pad.Square ? "SQ " : "")} {(_pad.Cross ? "X " : "")} {(_pad.Circle ? "O " : "")} {(_pad.Triangle ? "TR " : "")} | L1:{(_pad.L1 ? "✓" : "✗")} R1:{(_pad.R1 ? "✓" : "✗")} | Dpad:{(_pad.DpadUp ? "↑" : "")}{(_pad.DpadDown ? "↓" : "")}{(_pad.DpadLeft ? "←" : "")}{(_pad.DpadRight ? "→" : "")}", 
-                _fontSmall, brushSecondary, _rectControllerInfo.X + 12, _rectControllerInfo.Y + 58);
-
-            var footerRect = new Rectangle(24, 912, 852, 48);
-            DrawChamferPanel(g, footerRect, lowerPanelFill, Color.FromArgb(110, t.SecondaryNeon), 6);
-            var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("Ctrl+Shift+F9 Xbox  |  F10 Profile  |  Mouse Sliders to Adjust Values  // KIRITO1337X", _fontSmall, brushSecondary, footerRect, sfCenter);
-
-            using var borderPath = CreateChamferRect(new Rectangle(1, 1, Width - 3, Height - 3), 18);
-            using var borderPen = new Pen(t.PrimaryNeon, 2f);
-            g.DrawPath(borderPen, borderPath);
-
-            if (!_hoveredButton.IsEmpty && _hoverGlow > 0f)
-            {
-                float pulse = 0.78f + 0.22f * ((MathF.Sin(_glowPhase) + 1f) / 2f);
-                DrawButtonGlow(g, _hoveredButton, GetButtonGlowColor(_hoveredButton, t), _hoverGlow * pulse);
-            }
-            if (!_flashingButton.IsEmpty && _clickFlash > 0f)
-                DrawButtonGlow(g, _flashingButton, GetButtonGlowColor(_flashingButton, t), _clickFlash);
-        }
-
-        private void DrawStickRadar(Graphics g, Point center, int radius, int rawX, int rawY, string label, AnimeTheme t, int deadzone)
-        {
-            Rectangle r = new(center.X - radius, center.Y - radius, radius * 2, radius * 2);
-            using var bgBrush = new SolidBrush(Color.FromArgb(14, 12, 22));
-            using var ringPen = new Pen(Color.FromArgb(90, t.SecondaryNeon), 1.5f);
-            using var crossPen = new Pen(Color.FromArgb(45, t.SecondaryNeon), 1f) { DashStyle = DashStyle.Dot };
-            g.FillEllipse(bgBrush, r);
-            g.DrawEllipse(ringPen, r);
-            g.DrawLine(crossPen, center.X - radius, center.Y, center.X + radius, center.Y);
-            g.DrawLine(crossPen, center.X, center.Y - radius, center.X, center.Y + radius);
-
-            int dzRadius = Math.Max(3, (int)(radius * (deadzone / 100f)));
-            using var dzPen = new Pen(Color.FromArgb(100, t.PrimaryNeon), 1f);
-            g.DrawEllipse(dzPen, center.X - dzRadius, center.Y - dzRadius, dzRadius * 2, dzRadius * 2);
-
-            float normX = (rawX - 128) / 128f;
-            float normY = (rawY - 128) / 128f;
-            int dotX = center.X + (int)(normX * (radius - 6));
-            int dotY = center.Y + (int)(normY * (radius - 6));
-            using var linePen = new Pen(t.PrimaryNeon, 1.5f);
-            g.DrawLine(linePen, center.X, center.Y, dotX, dotY);
-            using var dotBrush = new SolidBrush(t.SecondaryNeon);
-            g.FillEllipse(dotBrush, dotX - 5, dotY - 5, 10, 10);
-            using var textBrush = new SolidBrush(t.TextDim);
-            g.DrawString(label, _fontSmall, textBrush, center.X - 22, center.Y - radius - 17);
-        }
-
-        private void DrawTriggerBar(Graphics g, Rectangle rect, int value, string label, AnimeTheme t)
-        {
-            using var bgBrush = new SolidBrush(Color.FromArgb(14, 12, 22));
-            using var borderPen = new Pen(Color.FromArgb(90, t.SecondaryNeon), 1.5f);
-            g.FillRectangle(bgBrush, rect);
-            int fillHeight = (int)((value / 255f) * rect.Height);
-            if (fillHeight > 0)
-            {
-                Rectangle fillRect = new(rect.X + 2, rect.Bottom - fillHeight, rect.Width - 3, fillHeight);
-                using var grad = new LinearGradientBrush(rect, t.PrimaryNeon, t.SecondaryNeon, LinearGradientMode.Vertical);
-                g.FillRectangle(grad, fillRect);
-            }
-            g.DrawRectangle(borderPen, rect);
-            using var textBrush = new SolidBrush(t.TextMain);
-            g.DrawString(label, _fontSmall, textBrush, rect.X + 2, rect.Y - 17);
-        }
-
-        private void DrawActionButtonNode(Graphics g, Point center, string symbol, bool pressed, AnimeTheme t)
-        {
-            Rectangle r = new(center.X - 13, center.Y - 13, 26, 26);
-            Color fill = pressed ? t.PrimaryNeon : Color.FromArgb(18, 16, 28);
-            Color border = pressed ? t.SecondaryNeon : Color.FromArgb(90, t.TextDim);
-            using var b = new SolidBrush(fill);
-            using var p = new Pen(border, 1.5f);
-            g.FillEllipse(b, r);
-            g.DrawEllipse(p, r);
-            using var tb = new SolidBrush(t.TextMain);
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString(symbol, symbol.Length > 1 ? _fontSub : _fontSymbol, tb, r, sf);
-        }
-
-        private static void DrawCyberSlider(Graphics g, Rectangle rect, int val, int max, AnimeTheme t)
-        {
-            int trackY = rect.Y + rect.Height / 2 - 3;
-            Rectangle track = new(rect.X, trackY, rect.Width, 6);
-            using var bgBrush = new SolidBrush(t.BgPanel);
-            using var borderPen = new Pen(Color.FromArgb(80, t.SecondaryNeon), 1);
-            g.FillRectangle(bgBrush, track);
-            g.DrawRectangle(borderPen, track);
-            int fillW = (int)((val / (float)max) * rect.Width);
-            if (fillW > 0)
-            {
-                using var fillBrush = new SolidBrush(t.PrimaryNeon);
-                g.FillRectangle(fillBrush, rect.X, trackY, fillW, 6);
-            }
-            int knobX = rect.X + fillW - 6;
-            Rectangle knob = new(Math.Clamp(knobX, rect.X, rect.Right - 12), rect.Y + 2, 12, rect.Height - 4);
-            using var knobBrush = new SolidBrush(t.SecondaryNeon);
-            g.FillRectangle(knobBrush, knob);
-        }
-
-        private static void DrawChamferPanel(Graphics g, Rectangle rect, Color fill, Color border, int cut)
-        {
-            using var path = CreateChamferRect(rect, cut);
-            using var brush = new SolidBrush(fill);
-            using var pen = new Pen(border, 1.5f);
-            g.FillPath(brush, path);
-            g.DrawPath(pen, path);
-        }
-
-        private static void DrawCyberButton(Graphics g, Rectangle rect, string text, Font font, Color fill, Color border, Color textColor)
-        {
-            DrawChamferPanel(g, rect, fill, border, 7);
-            using var tb = new SolidBrush(textColor);
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString(text, font, tb, rect, sf);
-        }
-
-        private Rectangle FindButtonAt(Point point)
-        {
-            Rectangle[] buttons =
-            {
-                _rectClose, _rectMin, _rectGitHub, _rectYouTube, _rectThemeBtn,
-                _rectConnection, _rectLed, _rectModeBtn, _rectUnlockBtn,
-                _rectHidHideBtn, _rectInstallVigem, _rectProfile, _rectTrigL,
-                _rectTrigR, _rectVibToggle, _rectTouchpadMode, _rectStartup,
-                _rectStickLSlider, _rectStickRSlider, _rectDeadzoneSlider,
-                _rectVibrationSlider
-            };
-
-            foreach (Rectangle button in buttons)
-            {
-                if (button.Contains(point))
-                    return button;
-            }
-            return Rectangle.Empty;
-        }
-
-        private Color GetButtonGlowColor(Rectangle button, AnimeTheme theme)
-        {
-            if (button == _rectClose)
-                return theme.PrimaryNeon;
-            if (button == _rectConnection && _engine.IsConnected)
-                return Color.FromArgb(255, 75, 75);
-            if (button == _rectLed)
-                return _config.ResolveLightbar(theme.PrimaryNeon);
-            return theme.SecondaryNeon;
-        }
-
-        private static void DrawButtonGlow(Graphics g, Rectangle button, Color color, float intensity)
-        {
-            if (intensity <= 0f)
-                return;
-
-            int alpha = (int)Math.Clamp(Math.Round(intensity * 36f), 0, 36);
-            using var outerPen = new Pen(Color.FromArgb(alpha, color), 12f);
-            using var middlePen = new Pen(Color.FromArgb(Math.Min(90, alpha * 2), color), 6f);
-            using var innerPen = new Pen(Color.FromArgb(Math.Min(180, alpha * 4), color), 2f);
-            using var outerPath = CreateChamferRect(Rectangle.Inflate(button, 4, 4), 9);
-            using var middlePath = CreateChamferRect(Rectangle.Inflate(button, 2, 2), 8);
-            using var innerPath = CreateChamferRect(button, 7);
-            g.DrawPath(outerPen, outerPath);
-            g.DrawPath(middlePen, middlePath);
-            g.DrawPath(innerPen, innerPath);
-        }
-
-        private void DrawSocialButton(
-            Graphics g,
-            Rectangle rect,
-            string label,
-            AnimeTheme theme,
-            Action<Graphics, Rectangle, Color> drawIcon)
-        {
-            DrawChamferPanel(g, rect, Color.FromArgb(230, theme.BgDark), theme.SecondaryNeon, 6);
-            var iconRect = new Rectangle(rect.X + 8, rect.Y + 7, 18, 18);
-            drawIcon(g, iconRect, theme.TextMain);
-            using var textBrush = new SolidBrush(theme.TextMain);
-            var textRect = new Rectangle(iconRect.Right + 5, rect.Y, rect.Right - iconRect.Right - 8, rect.Height);
-            var format = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-            g.DrawString(label, _fontSmall, textBrush, textRect, format);
-        }
-
-        private static void DrawGitHubIcon(Graphics g, Rectangle rect, Color color)
-        {
-            using var brush = new SolidBrush(color);
-            g.FillEllipse(brush, rect.X + 2, rect.Y + 5, 14, 12);
-            g.FillPolygon(brush, new[]
-            {
-                new Point(rect.X + 2, rect.Y + 9),
-                new Point(rect.X + 2, rect.Y + 1),
-                new Point(rect.X + 8, rect.Y + 5)
-            });
-            g.FillPolygon(brush, new[]
-            {
-                new Point(rect.X + 10, rect.Y + 5),
-                new Point(rect.X + 16, rect.Y + 1),
-                new Point(rect.X + 16, rect.Y + 9)
-            });
-            g.FillEllipse(brush, rect.X + 5, rect.Y + 13, 3, 5);
-            g.FillEllipse(brush, rect.X + 11, rect.Y + 13, 3, 5);
-        }
-
-        private static void DrawYouTubeIcon(Graphics g, Rectangle rect, Color color)
-        {
-            var logoRect = new Rectangle(rect.X + 1, rect.Y + 3, 16, 12);
-            using var logoBrush = new SolidBrush(Color.FromArgb(255, 255, 0, 0));
-            using var path = CreateChamferRect(logoRect, 4);
-            g.FillPath(logoBrush, path);
-            using var playBrush = new SolidBrush(color);
-            g.FillPolygon(playBrush, new[]
-            {
-                new Point(rect.X + 7, rect.Y + 6),
-                new Point(rect.X + 7, rect.Y + 12),
-                new Point(rect.X + 12, rect.Y + 9)
-            });
-        }
-
-        private void OpenSocialLink(string url)
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    this,
-                    ex.Message,
-                    "Unable to open link",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
-        }
-
-        private void DrawBatteryIndicator(Graphics g, Rectangle rect, AnimeTheme theme)
-        {
-            DrawChamferPanel(
-                g,
-                rect,
-                Color.FromArgb(150, theme.BgDark),
-                Color.FromArgb(110, theme.SecondaryNeon),
-                7);
-
-            bool connected = _engine.IsConnected;
-            bool charging = connected && _lastBatteryCharging;
-            string status = !_hasBatteryReading
-                ? "NO BATTERY DATA"
-                : charging
-                    ? "CHARGING"
-                    : connected
-                        ? "BATTERY"
-                        : "LAST READING";
-            Color accent = _hasBatteryReading
-                ? connected ? theme.SecondaryNeon : theme.TextDim
-                : theme.TextDim;
-
-            using (var labelBrush = new SolidBrush(accent))
-                g.DrawString(status, _fontSmall, labelBrush, rect.X + 12, rect.Y + 4);
-
-            var batteryBody = new Rectangle(rect.X + 12, rect.Y + 19, 112, 12);
-            var batteryTip = new Rectangle(batteryBody.Right + 1, batteryBody.Y + 3, 4, 6);
-            using var outlinePen = new Pen(Color.FromArgb(180, accent), 1.2f);
-            using var emptyBrush = new SolidBrush(Color.FromArgb(90, theme.BgDark));
-            using var tipBrush = new SolidBrush(accent);
-            g.FillRectangle(emptyBrush, batteryBody);
-            g.DrawRectangle(outlinePen, batteryBody);
-            g.FillRectangle(tipBrush, batteryTip);
-
-            if (_hasBatteryReading)
-            {
-                var inner = Rectangle.Inflate(batteryBody, -2, -2);
-                int fillWidth = inner.Width * _lastBatteryPercent / 100;
-                if (fillWidth > 0)
-                {
-                    var fillRect = new Rectangle(inner.X, inner.Y, fillWidth, inner.Height);
-                    using var fillBrush = new LinearGradientBrush(
-                        fillRect,
-                        Color.FromArgb(connected ? 210 : 100, theme.PrimaryNeon),
-                        Color.FromArgb(connected ? 230 : 130, theme.SecondaryNeon),
-                        LinearGradientMode.Horizontal);
-                    g.FillRectangle(fillBrush, fillRect);
-
-                    if (charging && fillWidth > 10)
-                    {
-                        var graphicsState = g.Save();
-                        try
-                        {
-                            g.SetClip(fillRect);
-                            int shimmerWidth = Math.Min(18, fillWidth);
-                            int animationTravel = fillWidth + shimmerWidth;
-                            int shimmerX = inner.X +
-                                (int)((Environment.TickCount64 / 35) % animationTravel) -
-                                shimmerWidth;
-                            using var shimmerBrush = new SolidBrush(
-                                Color.FromArgb(150, theme.TextMain));
-                            g.FillRectangle(
-                                shimmerBrush,
-                                shimmerX,
-                                inner.Y,
-                                shimmerWidth,
-                                inner.Height);
-                        }
-                        finally
-                        {
-                            g.Restore(graphicsState);
-                        }
-                    }
-                }
-            }
-
-            string level = _hasBatteryReading ? $"{_lastBatteryPercent}%" : "--%";
-            using var levelBrush = new SolidBrush(_hasBatteryReading ? theme.TextMain : theme.TextDim);
-            var levelRect = new Rectangle(rect.X + 132, rect.Y + 15, rect.Width - 140, 20);
-            var levelFormat = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-            g.DrawString(level, _fontSub, levelBrush, levelRect, levelFormat);
-        }
-
-        private static GraphicsPath CreateChamferRect(Rectangle r, int cut)
-        {
-            GraphicsPath path = new();
-            path.AddPolygon(new[]
-            {
-                new Point(r.Left + cut, r.Top),
-                new Point(r.Right - cut, r.Top),
-                new Point(r.Right, r.Top + cut),
-                new Point(r.Right, r.Bottom - cut),
-                new Point(r.Right - cut, r.Bottom),
-                new Point(r.Left + cut, r.Bottom),
-                new Point(r.Left, r.Bottom - cut),
-                new Point(r.Left, r.Top + cut)
-            });
-            path.CloseFigure();
-            return path;
-        }
-
         private void OnAppClosing(object? sender, FormClosingEventArgs e)
         {
             if (!_reallyExit && _config.MinimizeToTray && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
-                _tray?.HideToTray();
+                _tray.HideToTray();
                 return;
             }
 
-            _hudTimer.Stop();
+            _timer.Stop();
             _hotkeys?.Dispose();
             _profiles.Dispose();
-            _engine.Changed -= OnEngineChanged;
             _engine.Stop();
+            Save();
+            HidHideService.Flush(3000);
             HidHideService.Apply(false, null);
-            try { _tray?.Dispose(); } catch { }
-            _fontTitle.Dispose();
-            _fontSmall.Dispose();
-            _fontSub.Dispose();
-            _fontSymbol.Dispose();
+            try { _tray.Dispose(); } catch { }
+        }
+
+        private static Icon LoadAppIcon()
+        {
+            try
+            {
+                string? exe = Environment.ProcessPath;
+                if (exe != null && Icon.ExtractAssociatedIcon(exe) is { } icon)
+                    return icon;
+            }
+            catch { }
+            return SystemIcons.Application;
         }
     }
 }

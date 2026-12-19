@@ -80,16 +80,29 @@ namespace DualSenseApp.Hid
             }
             catch
             {
-                try
-                {
-                    _stream.SetFeature(report);
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
+                return false;
             }
+        }
+
+        /// <summary>
+        /// Reading the calibration feature report switches a Bluetooth DualSense
+        /// (0x05) or DualShock 4 (0x02) from the reduced 0x01 report to the full
+        /// report with touchpad, motion and battery data.
+        /// </summary>
+        public void RequestFullReports(bool ds4)
+        {
+            if (_stream == null || _device == null)
+                return;
+            try
+            {
+                int len = _device.GetMaxFeatureReportLength();
+                if (len <= 0)
+                    len = 64;
+                var buf = new byte[len];
+                buf[0] = ds4 ? (byte)0x02 : (byte)0x05;
+                _stream.GetFeature(buf);
+            }
+            catch { }
         }
 
         public int InputBufferSize =>
